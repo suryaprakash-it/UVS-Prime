@@ -1,0 +1,544 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createCheckoutController } from './controllers/checkout.controller.js'
+import { createPaymentAttempt } from './controllers/order.controller.js'
+import { createOrderController } from './controllers/order.controller.js'
+
+const CONFIGURATION_KEYS = [
+  'PAYMENT_MODE',
+  'NODE_ENV',
+  'VERCEL_ENV',
+  'COD_ENABLED',
+  'SHIPPING_MODE',
+  'MOCK_SHIPPING_UNSERVICEABLE_PINCODES',
+  'SHIPROCKET_TOKEN',
+  'SHIPROCKET_PICKUP_PINCODE',
+  'SHIPROCKET_API_URL',
+  'SHIPROCKET_COD_SHIPMENT_ENABLED',
+  'RAZORPAY_ENV',
+  'RAZORPAY_CAPTURE_MODE',
+  'RAZORPAY_TEST_KEY_ID',
+  'RAZORPAY_TEST_KEY_SECRET',
+  'RAZORPAY_TEST_WEBHOOK_SECRET',
+  'RAZORPAY_LIVE_KEY_ID',
+  'RAZORPAY_LIVE_KEY_SECRET',
+  'RAZORPAY_LIVE_WEBHOOK_SECRET',
+  'RAZORPAY_KEY_ID',
+  'RAZORPAY_KEY_SECRET',
+  'RAZORPAY_WEBHOOK_SECRET',
+]
+
+function configureRazorpayTest(context) {
+  const original = Object.fromEntries(CONFIGURATION_KEYS.map((key) => [key, process.env[key]]))
+  context.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  for (const key of CONFIGURATION_KEYS) delete process.env[key]
+  process.env.PAYMENT_MODE = 'razorpay'
+  process.env.NODE_ENV = 'test'
+  process.env.RAZORPAY_ENV = 'test'
+  process.env.RAZORPAY_CAPTURE_MODE = 'automatic'
+  process.env.COD_ENABLED = 'false'
+  process.env.RAZORPAY_TEST_KEY_ID = 'rzp_test_synthetic'
+  process.env.RAZORPAY_TEST_KEY_SECRET = 'synthetic-private-key'
+  process.env.RAZORPAY_TEST_WEBHOOK_SECRET = 'synthetic-webhook-secret'
+}
+
+function responseStub() {
+  return {
+    statusCode: 200,
+    status(code) {
+      this.statusCode = code
+      return this
+    },
+    json(payload) {
+      this.payload = payload
+      return this
+    },
+  }
+}
+
+function checkoutOptionsPrisma(marker, { standardFee = 99, expressFee = 199, codFee = 0 } = {}) {
+  return {
+    paymentDataEnvironment: { findUnique: async () => marker },
+    shippingConfig: {
+      findUnique: async () => ({ standardFee, expressFee, codFee }),
+    },
+    shippingProviderConfig: {
+      findUnique: async () => ({ shiprocketEnabled: false, manualCourierEnabled: true }),
+    },
+    shippingPolicy: {
+      findMany: async () => [{
+        policyKey: 'GLOBAL',
+        vendorId: null,
+        status: 'ACTIVE',
+        rules: [{
+          regionCode: 'IN:*',
+          freeShippingThreshold: 1499,
+          standardFee,
+          expressFee,
+        }],
+      }],
+    },
+  }
+}
+
+function configureOfflineShiprocket(context, { serviceable = true } = {}) {
+  const originalFetch = globalThis.fetch
+  context.after(() => { globalThis.fetch = originalFetch })
+  process.env.SHIPPING_MODE = 'shiprocket'
+  process.env.SHIPROCKET_TOKEN = 'offline-test-token'
+  process.env.SHIPROCKET_PICKUP_PINCODE = '560001'
+  process.env.SHIPROCKET_API_URL = 'https://shiprocket.example.test/v1'
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      data: {
+        available_courier_companies: serviceable
+          ? [{ courier_company_id: 7, courier_name: 'Offline test courier' }]
+          : [],
+      },
+    }),
+  })
+}
+
+function codQuotePrisma(price) {
+  const client = checkoutOptionsPrisma(null, { standardFee: 0, expressFee: 0 })
+  client.shippingConfig = {
+    findUnique: async () => ({ standardFee: 0, expressFee: 0, codFee: 40 }),
+  }
+  client.shippingProviderConfig = {
+    findUnique: async () => ({ shiprocketEnabled: true, manualCourierEnabled: false }),
+  }
+  client.cart = {
+    findUnique: async () => ({
+      items: [{ quantity: 1, product: { price, vendorId: null } }],
+    }),
+  }
+  client.address = {
+    findFirst: async () => ({ state: 'Karnataka', pincode: '560001' }),
+  }
+  return client
+}
+
+function codOrderPlacementPrisma({ standardFee = 0, state = 'Karnataka', pincode = '560001' } = {}) {
+  let orderCreateCalls = 0
+  const order = {
+    findFirst: async () => null,
+    create: async () => { orderCreateCalls += 1 },
+  }
+  const tx = {
+    $queryRaw: async () => [],
+    order,
+    cart: {
+      findUnique: async () => ({
+        id: 'cart-1',
+        items: [{
+          productId: 'product-1',
+          variantId: null,
+          quantity: 1,
+          product: {
+            id: 'product-1',
+            name: 'Offline COD test product',
+            price: 2960.01,
+            stock: 5,
+            isActive: true,
+            status: 'published',
+            productType: 'simple',
+            vendorId: null,
+            gstRate: null,
+            commerceMetadata: { freeDelivery: false },
+          },
+          variant: null,
+        }],
+      }),
+    },
+    shippingConfig: {
+      findUnique: async () => ({
+        standardFee,
+        expressFee: 0,
+        codFee: 40,
+        freeThreshold: null,
+      }),
+    },
+    shippingPolicy: {
+      findMany: async () => [{
+        vendorId: null,
+        policyKey: 'GLOBAL',
+        source: 'ADMIN',
+        status: 'ACTIVE',
+        rules: [{
+          regionCode: 'IN:*',
+          standardFee,
+          expressFee: 0,
+          freeShippingThreshold: null,
+        }],
+      }],
+    },
+  }
+  return {
+    orderCreateCalls: () => orderCreateCalls,
+    prisma: {
+      $transaction: async (callback) => callback(tx),
+      order,
+      address: {
+        findFirst: async () => ({
+          id: 'address-1',
+          fullName: 'Offline Test Customer',
+          phone: '+919876543210',
+          line1: 'Test Road',
+          locality: 'Test Locality',
+          city: 'Test City',
+          state,
+          pincode,
+        }),
+      },
+      shippingProviderConfig: {
+        findUnique: async () => ({ shiprocketEnabled: true, manualCourierEnabled: false }),
+      },
+    },
+  }
+}
+
+test('checkout options do not advertise Razorpay until the database marker matches', async (context) => {
+  configureRazorpayTest(context)
+  const originalCodSetting = process.env.COD_ENABLED
+  process.env.COD_ENABLED = 'true'
+  context.after(() => {
+    if (originalCodSetting === undefined) delete process.env.COD_ENABLED
+    else process.env.COD_ENABLED = originalCodSetting
+  })
+  const response = responseStub()
+  await createCheckoutController({ prisma: checkoutOptionsPrisma(null) })
+    .getCheckoutOptions({}, response)
+
+  assert.equal(response.payload.data.onlinePaymentAvailable, false)
+  assert.equal(response.payload.data.paymentMethods.includes('online'), false)
+  assert.match(response.payload.data.onlinePaymentUnavailableReason, /database environment is verified/)
+  assert.equal(response.payload.data.codAvailable, false)
+  assert.match(response.payload.data.codUnavailableReason, /courier that can verify COD serviceability/)
+
+  const verifiedResponse = responseStub()
+  await createCheckoutController({
+    prisma: checkoutOptionsPrisma({ environment: 'test' }),
+  }).getCheckoutOptions({}, verifiedResponse)
+  assert.equal(verifiedResponse.payload.data.onlinePaymentAvailable, true)
+  assert.equal(verifiedResponse.payload.data.paymentMethods.includes('online'), true)
+})
+
+test('Razorpay Test payment initiation stops before provider access without a matching database marker', async (context) => {
+  configureRazorpayTest(context)
+  let providerCalls = 0
+  await assert.rejects(
+    createPaymentAttempt({
+      id: 'test-order',
+      orderNumber: 'UVS-TEST-ORDER',
+      total: 1000,
+    }, {
+      client: {
+        order: { findUnique: async () => ({ id: 'test-order', status: 'pending' }) },
+        paymentDataEnvironment: { findUnique: async () => null },
+      },
+      createProviderOrder: async () => {
+        providerCalls += 1
+        throw new Error('Provider must not be called.')
+      },
+    }),
+    { code: 'PAYMENT_DATA_ENVIRONMENT_MISMATCH' },
+  )
+  assert.equal(providerCalls, 0)
+})
+
+test('checkout rejects COD when only Manual Courier is configured', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  process.env.SHIPPING_MODE = 'mock'
+  const client = checkoutOptionsPrisma(null)
+  client.cart = {
+    findUnique: async () => ({
+      items: [{ quantity: 1, product: { price: 100, vendorId: null } }],
+    }),
+  }
+  client.address = {
+    findFirst: async () => ({ state: 'Karnataka', pincode: '560001' }),
+  }
+  const response = responseStub()
+  await createCheckoutController({ prisma: client }).calculateShipping({
+    user: { id: 'customer-1' },
+    body: { addressId: 'address-1', paymentMethod: 'cod', courierMethod: 'manual' },
+  }, response)
+
+  assert.equal(response.statusCode, 422)
+  assert.match(response.payload.error.message, /unavailable for this courier or delivery PIN code/)
+})
+
+test('checkout rejects COD for vendor-supplied items without vendor shipment eligibility', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  const client = checkoutOptionsPrisma(null)
+  client.cart = {
+    findUnique: async () => ({
+      items: [{ quantity: 1, product: { price: 100, vendorId: 'vendor-1' } }],
+    }),
+  }
+  const response = responseStub()
+  await createCheckoutController({ prisma: client }).calculateShipping({
+    user: { id: 'customer-1' },
+    body: { paymentMethod: 'cod' },
+  }, response)
+
+  assert.equal(response.statusCode, 422)
+  assert.match(response.payload.error.message, /vendor-supplied items/)
+})
+
+test('COD quote accepts a ₹3,000 final total and rejects totals above the limit', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  configureOfflineShiprocket(context)
+  const controller = createCheckoutController({ prisma: codQuotePrisma(2960) })
+  const acceptedResponse = responseStub()
+  await controller.calculateShipping({
+    user: { id: 'customer-1' },
+    body: { addressId: 'address-1', paymentMethod: 'cod', courierMethod: 'shiprocket' },
+  }, acceptedResponse)
+  assert.equal(acceptedResponse.statusCode, 200)
+  assert.equal(acceptedResponse.payload.data.total, 3000)
+  assert.deepEqual(acceptedResponse.payload.data.codEligibility, { eligible: true, reason: null })
+
+  const rejectedResponse = responseStub()
+  await createCheckoutController({ prisma: codQuotePrisma(2960.01) }).calculateShipping({
+    user: { id: 'customer-1' },
+    body: { addressId: 'address-1', paymentMethod: 'cod', courierMethod: 'shiprocket' },
+  }, rejectedResponse)
+  assert.equal(rejectedResponse.statusCode, 200)
+  assert.equal(rejectedResponse.payload.data.total, 3000.01)
+  assert.equal(rejectedResponse.payload.data.codEligibility.eligible, false)
+  assert.match(rejectedResponse.payload.data.codEligibility.reason, /orders up to ₹3,000/)
+})
+
+test('COD quote rejects PINs that the courier does not report as serviceable', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  configureOfflineShiprocket(context, { serviceable: false })
+  const response = responseStub()
+  await createCheckoutController({ prisma: codQuotePrisma(1000) }).calculateShipping({
+    user: { id: 'customer-1' },
+    body: { addressId: 'address-1', paymentMethod: 'cod', courierMethod: 'shiprocket' },
+  }, response)
+
+  assert.equal(response.statusCode, 422)
+  assert.match(response.payload.error.message, /not available for this PIN code/)
+})
+
+test('order placement rejects COD above ₹3,000 using server-calculated product and COD fees', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  process.env.SHIPPING_MODE = 'shiprocket'
+  configureOfflineShiprocket(context)
+  const fixture = codOrderPlacementPrisma()
+  const controller = createOrderController({ prisma: fixture.prisma })
+
+  await assert.rejects(
+    controller.placeOrder({
+      user: { id: 'customer-1' },
+      body: {
+        addressId: 'address-1',
+        email: 'buyer@example.test',
+        phone: '+919876543210',
+        courierMethod: 'shiprocket',
+        paymentMethod: 'cod',
+        requestId: 'e0b15a72-8933-4f15-9b01-fb1d1b40d8dd',
+      },
+    }, responseStub()),
+    (error) => error.status === 422
+      && error.code === 'COD_ORDER_LIMIT_EXCEEDED'
+      && /orders up to ₹3,000/.test(error.message),
+  )
+
+  assert.equal(fixture.orderCreateCalls(), 0)
+})
+
+test('order placement rejects COD when the server cannot calculate the regional shipping quote', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  process.env.SHIPPING_MODE = 'shiprocket'
+  configureOfflineShiprocket(context)
+  const fixture = codOrderPlacementPrisma({
+    standardFee: null,
+    state: 'Tamil Nadu',
+    pincode: '623707',
+  })
+
+  await assert.rejects(
+    createOrderController({ prisma: fixture.prisma }).placeOrder({
+      user: { id: 'customer-1' },
+      body: {
+        addressId: 'address-1',
+        email: 'buyer@example.test',
+        phone: '+919876543210',
+        courierMethod: 'shiprocket',
+        paymentMethod: 'cod',
+        requestId: 'e0b15a72-8933-4f15-9b01-fb1d1b40d8dd',
+      },
+    }, responseStub()),
+    (error) => error.code === 'SHIPPING_FEE_NOT_CONFIGURED'
+      && error.message === 'Shipping fees are not configured for region TN.',
+  )
+
+  assert.equal(fixture.orderCreateCalls(), 0)
+})
+
+test('checkout options keep standard delivery available when express has no configured fee', async (context) => {
+  configureRazorpayTest(context)
+  const response = responseStub()
+  await createCheckoutController({
+    prisma: checkoutOptionsPrisma({ environment: 'test' }, { expressFee: null }),
+  }).getCheckoutOptions({}, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.payload.data.shippingMethods, ['standard'])
+  assert.deepEqual(response.payload.data.shippingFees, { standard: 99, express: null })
+})
+
+test('checkout options calculate Standard and Express for the selected Tamil Nadu address', async (context) => {
+  configureRazorpayTest(context)
+  const client = checkoutOptionsPrisma({ environment: 'test' }, { standardFee: null, expressFee: null })
+  client.cart = {
+    findUnique: async () => ({
+      items: [{ quantity: 1, product: { price: 500, vendorId: null, commerceMetadata: { freeDelivery: false } } }],
+    }),
+  }
+  client.address = {
+    findFirst: async ({ where }) => {
+      assert.deepEqual(where, { id: 'address-tn', userId: 'customer-1' })
+      return { state: 'Tamil Nadu', pincode: '623707' }
+    },
+  }
+  client.shippingPolicy = {
+    findMany: async () => [{
+      policyKey: 'GLOBAL',
+      vendorId: null,
+      status: 'ACTIVE',
+      rules: [
+        { regionCode: 'IN:*', freeShippingThreshold: 1499, standardFee: 60, expressFee: 90 },
+        { regionCode: 'TN', freeShippingThreshold: 899, standardFee: 40, expressFee: 70 },
+      ],
+    }],
+  }
+  const response = responseStub()
+  await createCheckoutController({ prisma: client }).getCheckoutOptions({
+    user: { id: 'customer-1' },
+    query: { addressId: 'address-tn', pincode: '623707' },
+  }, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(response.payload.data.shippingMethods, ['standard', 'express'])
+  assert.deepEqual(response.payload.data.shippingFees, { standard: 40, express: 70 })
+  assert.equal(response.payload.data.freeShippingThreshold, 899)
+})
+
+test('checkout options keep COD unavailable when its configured fee is missing', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  const response = responseStub()
+  await createCheckoutController({
+    prisma: checkoutOptionsPrisma({ environment: 'test' }, { codFee: null }),
+  }).getCheckoutOptions({}, response)
+
+  assert.equal(response.payload.data.codAvailable, false)
+  assert.equal(response.payload.data.codUnavailableReason, 'Cash on Delivery is unavailable because its fee is not configured.')
+})
+
+test('checkout options keep payment readiness separate when delivery fees are missing', async (context) => {
+  configureRazorpayTest(context)
+  process.env.VERCEL_ENV = 'preview'
+  const response = responseStub()
+
+  await createCheckoutController({
+    prisma: checkoutOptionsPrisma({ environment: 'test' }, { standardFee: null, expressFee: null }),
+  }).getCheckoutOptions({}, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.equal(response.payload.data.onlinePaymentAvailable, true)
+  assert.equal(response.payload.data.razorpayTestModeReady, true)
+  assert.deepEqual(response.payload.data.paymentMethods, ['online'])
+  assert.deepEqual(response.payload.data.shippingMethods, [])
+  assert.deepEqual(response.payload.data.courierMethods, [])
+  assert.deepEqual(response.payload.data.shippingFees, { standard: null, express: null })
+  assert.match(response.payload.data.shippingConfigurationError, /IN:\*/)
+})
+
+test('order creation checks the environment marker before touching checkout data', async (context) => {
+  configureRazorpayTest(context)
+  let orderReads = 0
+  const controller = createOrderController({
+    prisma: {
+      paymentDataEnvironment: { findUnique: async () => null },
+      order: { findFirst: async () => { orderReads += 1; return null } },
+    },
+  })
+
+  await assert.rejects(
+    controller.placeOrder({
+      user: { id: 'customer-1' },
+      body: {
+        addressId: 'address-1',
+        email: 'buyer@example.test',
+        phone: '9876543210',
+        paymentMethod: 'online',
+        requestId: '95e46be8-2c88-4824-8b2f-92e55721ca31',
+      },
+    }, responseStub()),
+    (error) => error.code === 'PAYMENT_DATA_ENVIRONMENT_MISMATCH',
+  )
+  assert.equal(orderReads, 0)
+})
+
+test('duplicate checkout cannot reopen an unknown payment attempt', async (context) => {
+  configureRazorpayTest(context)
+  const controller = createOrderController({
+    prisma: {
+      paymentDataEnvironment: { findUnique: async () => ({ environment: 'test' }) },
+      order: {
+        findFirst: async () => ({
+          id: 'order-1',
+          orderNumber: 'UVS-TEST',
+          paymentMethod: 'online',
+          paymentStatus: 'processing',
+          status: 'pending',
+        }),
+      },
+      paymentAttempt: {
+        findFirst: async () => ({
+          id: 'attempt-1',
+          provider: 'razorpay',
+          providerEnvironment: 'test',
+          captureMode: 'automatic',
+          gatewayOrderId: 'order_provider_unknown',
+          amount: 12500,
+          currency: 'INR',
+          status: 'unknown',
+        }),
+      },
+    },
+  })
+  const response = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      paymentMethod: 'online',
+      requestId: '95e46be8-2c88-4824-8b2f-92e55721ca31',
+    },
+  }, response)
+
+  assert.equal(response.statusCode, 409)
+  assert.match(response.payload.error.message, /manual reconciliation/)
+  assert.equal(response.payload.data, undefined)
+})
