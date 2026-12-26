@@ -2,6 +2,7 @@ import { isValidRequestId } from './request-reference.js'
 
 const configuredApiUrl = import.meta.env ? import.meta.env.VITE_API_URL : undefined
 export const API_BASE_URL = (configuredApiUrl || '/api').replace(/\/+$/, '')
+const DEFAULT_REQUEST_TIMEOUT_MS = 20000
 const TOKEN_KEY = 'uvsprime_auth_token'
 const PUBLIC_AUTH_PATHS = new Set([
   '/auth/admin-setup',
@@ -18,12 +19,13 @@ const PUBLIC_AUTH_PATHS = new Set([
 let redirectingForExpiredSession = false
 
 export class ApiError extends Error {
-  constructor(message, status, details, requestId = null) {
+  constructor(message, status, details, requestId = null, code = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.details = details
     this.requestId = isValidRequestId(requestId) ? requestId : null
+    if (code) this.code = code
   }
 }
 
@@ -63,14 +65,47 @@ function handleUnauthorized(path) {
 }
 
 export async function apiRequest(path, options = {}) {
-  const { includeMetadata = false, ...requestOptions } = options
+  const {
+    includeMetadata = false,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    signal: callerSignal,
+    ...requestOptions
+  } = options
   const { headers } = createRequestHeaders(options.headers)
   if (options.body !== undefined) headers.set('Content-Type', 'application/json')
+  const controller = new AbortController()
+  let timedOut = false
+  let timeoutId = null
+  const onCallerAbort = () => controller.abort(callerSignal?.reason)
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort(callerSignal.reason)
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+  }
   let response
   try {
-    response = await fetch(`${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`, { ...requestOptions, headers, body: options.body === undefined ? undefined : JSON.stringify(options.body) })
+    response = await fetch(`${API_BASE_URL}${path.startsWith('/') ? path : `/${path}`}`, {
+      ...requestOptions,
+      headers,
+      signal: controller.signal,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    })
   } catch (error) {
+    if (timedOut) {
+      throw new ApiError('This request took too long. Please try again.', 0, error, null, 'REQUEST_TIMEOUT')
+    }
+    if (callerSignal?.aborted) {
+      throw error
+    }
     throw new ApiError('We couldn’t reach the store service. Please try again shortly.', 0, error)
+  } finally {
+    if (timeoutId !== null) clearTimeout(timeoutId)
+    if (callerSignal) callerSignal.removeEventListener('abort', onCallerAbort)
   }
   if (response.status === 204) return null
   const contentType = response.headers.get('content-type') || ''

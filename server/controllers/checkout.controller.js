@@ -18,7 +18,7 @@ import {
 } from '../shipping.js'
 import { codOrderLimitMessage, isCodOrderValueEligible } from '../cod-eligibility.js'
 
-async function shippingTotalsIfConfigured(deliveryMethod, prisma, subtotal = 0, items = [], location = {}) {
+async function shippingTotalsIfConfigured(deliveryMethod, prisma, subtotal = 0, items = [], location = {}, preloaded = {}) {
   try {
     return {
       totals: await calculateTotals(subtotal, null, deliveryMethod, prisma, 'online', {
@@ -26,6 +26,8 @@ async function shippingTotalsIfConfigured(deliveryMethod, prisma, subtotal = 0, 
         state: location.state,
         pincode: location.pincode,
         requireConfiguredFee: items.length === 0,
+        ...(preloaded.shippingConfig ? { shippingConfig: preloaded.shippingConfig } : {}),
+        ...(preloaded.shippingPolicies !== undefined ? { shippingPolicies: preloaded.shippingPolicies } : {}),
       }),
       error: null,
     }
@@ -37,6 +39,25 @@ async function shippingTotalsIfConfigured(deliveryMethod, prisma, subtotal = 0, 
     ].includes(error.code)) throw error
     return { totals: null, error: error.message }
   }
+}
+
+async function shippingPoliciesIfAvailable(prisma, items = []) {
+  if (typeof prisma.shippingPolicy?.findMany !== 'function') {
+    return { policies: undefined, error: null }
+  }
+  const vendorIds = [...new Set((items || []).map((item) => item.product?.vendorId).filter(Boolean))]
+  const policies = await prisma.shippingPolicy.findMany({
+    where: {
+      status: 'ACTIVE',
+      effectiveAt: { lte: new Date() },
+      OR: [
+        { vendorId: null, policyKey: 'GLOBAL' },
+        ...(vendorIds.length ? [{ vendorId: { in: vendorIds } }] : []),
+      ],
+    },
+    include: { rules: true },
+  })
+  return { policies, error: null }
 }
 
 async function shippingConfigIfConfigured(prisma) {
@@ -78,14 +99,16 @@ export function createCheckoutController({ prisma }) {
         paymentMethod: z.enum(['cod', 'online']).default('online'),
         addressId: z.string().trim().min(1).max(191).optional(),
       }).strict().parse(request.body)
-      const cart = await prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart })
+      const [cart, address] = await Promise.all([
+        prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart }),
+        input.addressId
+          ? prisma.address.findFirst({
+              where: { id: input.addressId, userId: request.user.id },
+              select: { state: true, pincode: true },
+            })
+          : Promise.resolve(null),
+      ])
       if (!cart?.items.length) return response.status(400).json({ error: { message: 'Add an available product before applying a coupon.' } })
-      const address = input.addressId
-        ? await prisma.address.findFirst({
-            where: { id: input.addressId, userId: request.user.id },
-            select: { state: true, pincode: true },
-          })
-        : null
       if (input.addressId && !address) return response.status(404).json({ error: { message: 'Select a saved delivery address to continue.' } })
       const subtotal = cartSubtotal(cart.items)
       const totals = await calculateTotals(subtotal, input.code, input.deliveryMethod, prisma, input.paymentMethod, {
@@ -105,7 +128,15 @@ export function createCheckoutController({ prisma }) {
         couponCode: z.string().trim().max(50).optional(),
         courierMethod: z.enum(['shiprocket', 'manual']).optional(),
       }).strict().parse(request.body)
-      const cart = await prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart })
+      const [cart, address] = await Promise.all([
+        prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart }),
+        input.addressId
+          ? prisma.address.findFirst({
+              where: { id: input.addressId, userId: request.user.id },
+              select: { state: true, pincode: true },
+            })
+          : Promise.resolve(null),
+      ])
       if (!cart?.items.length) return response.status(400).json({ error: { message: 'Add an available product before calculating shipping.' } })
       if (input.paymentMethod === 'cod' && !codEnabled()) {
         return response.status(422).json({ error: { message: 'Cash on Delivery is disabled for this checkout.' } })
@@ -113,26 +144,22 @@ export function createCheckoutController({ prisma }) {
       if (input.paymentMethod === 'cod' && cart.items.some((item) => item.product?.vendorId)) {
         return response.status(422).json({ error: { message: 'Cash on Delivery is unavailable for carts containing vendor-supplied items until vendor shipment COD eligibility is configured.' } })
       }
-      const address = input.addressId
-        ? await prisma.address.findFirst({
-            where: { id: input.addressId, userId: request.user.id },
-            select: { state: true, pincode: true },
-          })
-        : null
       if (input.addressId && !address) return response.status(404).json({ error: { message: 'Select a saved delivery address to continue.' } })
       const subtotal = cartSubtotal(cart.items)
-      const totals = await calculateTotals(subtotal, input.couponCode, input.deliveryMethod, prisma, input.paymentMethod, {
-        items: cart.items,
-        state: address?.state,
-        pincode: address?.pincode || input.pincode,
-      })
       const pincode = address?.pincode || input.pincode
-      const courierCheck = pincode
-        ? await checkCourierMethods({
-            pincode,
-            cod: input.paymentMethod === 'cod',
-          }, { client: prisma })
-        : null
+      const [totals, courierCheck] = await Promise.all([
+        calculateTotals(subtotal, input.couponCode, input.deliveryMethod, prisma, input.paymentMethod, {
+          items: cart.items,
+          state: address?.state,
+          pincode,
+        }),
+        pincode
+          ? checkCourierMethods({
+              pincode,
+              cod: input.paymentMethod === 'cod',
+            }, { client: prisma })
+          : Promise.resolve(null),
+      ])
       if (courierCheck && !courierCheck.configured) {
         return response.status(503).json({ error: { message: 'No courier method is enabled for checkout.' } })
       }
@@ -170,12 +197,27 @@ export function createCheckoutController({ prisma }) {
         addressId: z.string().trim().min(1).max(191).optional(),
         pincode: z.string().regex(/^\d{6}$/).optional(),
       }).strict().parse(request.query || {})
-      const address = input.addressId && request.user
-        ? await prisma.address.findFirst({
-            where: { id: input.addressId, userId: request.user.id },
-            select: { state: true, pincode: true },
-          })
+      const paymentConfigured = paymentAvailable()
+      const configuredPaymentMode = paymentConfigured ? paymentMode() : null
+      const environment = configuredPaymentMode === 'razorpay'
+        ? razorpayEnvironment()
         : null
+      const [address, marker, cart, shippingResult, providerResult] = await Promise.all([
+        input.addressId && request.user
+          ? prisma.address.findFirst({
+              where: { id: input.addressId, userId: request.user.id },
+              select: { state: true, pincode: true },
+            })
+          : Promise.resolve(null),
+        environment
+          ? prisma.paymentDataEnvironment.findUnique({ where: { id: 'primary' } })
+          : Promise.resolve(null),
+        request.user
+          ? prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart })
+          : Promise.resolve(null),
+        shippingConfigIfConfigured(prisma),
+        shippingProvidersIfConfigured(prisma),
+      ])
       if (input.addressId && !address) {
         return response.status(request.user ? 404 : 401).json({
           error: { message: request.user ? 'Select a saved delivery address to continue.' : 'Sign in to use a saved delivery address.' },
@@ -185,26 +227,18 @@ export function createCheckoutController({ prisma }) {
         state: address?.state,
         pincode: address?.pincode || input.pincode,
       }
-      const paymentConfigured = paymentAvailable()
-      const configuredPaymentMode = paymentConfigured ? paymentMode() : null
-      const environment = configuredPaymentMode === 'razorpay'
-        ? razorpayEnvironment()
-        : null
-      const marker = environment
-        ? await prisma.paymentDataEnvironment.findUnique({ where: { id: 'primary' } })
-        : null
       const onlinePaymentAvailable = paymentConfigured
         && (!environment || marker?.environment === environment)
-      const cart = request.user
-        ? await prisma.cart.findUnique({ where: { userId: request.user.id }, include: includeAvailableCart })
-        : null
       const cartItems = cart?.items || []
       const subtotal = cartSubtotal(cartItems)
-      const [shippingResult, standardResult, expressResult, providerResult] = await Promise.all([
-        shippingConfigIfConfigured(prisma),
-        shippingTotalsIfConfigured('standard', prisma, subtotal, cartItems, location),
-        shippingTotalsIfConfigured('express', prisma, subtotal, cartItems, location),
-        shippingProvidersIfConfigured(prisma),
+      const policiesResult = await shippingPoliciesIfAvailable(prisma, cartItems)
+      const preloaded = {
+        shippingConfig: shippingResult.config || undefined,
+        shippingPolicies: policiesResult.policies,
+      }
+      const [standardResult, expressResult] = await Promise.all([
+        shippingTotalsIfConfigured('standard', prisma, subtotal, cartItems, location, preloaded),
+        shippingTotalsIfConfigured('express', prisma, subtotal, cartItems, location, preloaded),
       ])
       const providerSettings = providerResult.settings
       const shiprocketAvailability = providerSettings.shiprocketEnabled

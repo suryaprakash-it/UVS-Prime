@@ -14,6 +14,7 @@ export function AuthPage({ route, navigate, onAuthenticated, adminLogin = false,
   const [googleSignInMessage, setGoogleSignInMessage] = useState('')
   async function handleSubmit(event) {
     event.preventDefault()
+    if (loading) return
     setFeedback(null)
     const fullName = new FormData(event.currentTarget).get('fullName')
     if (mode === 'register' && !String(fullName || '').trim()) {
@@ -53,6 +54,8 @@ export function AuthPage({ route, navigate, onAuthenticated, adminLogin = false,
             ? 'Access denied. Use the email and password for an existing Admin account.'
             : adminRecovery
               ? error.message
+              : error.code === 'REQUEST_TIMEOUT'
+              ? 'Sign-in took too long. Please check your connection and try again.'
               : error.status === 0
               ? 'We couldn’t reach account services. Please try again shortly.'
               : mode === 'login' && error.status === 401
@@ -197,6 +200,7 @@ export function ResetPasswordPage({ navigate, adminRecovery = false }) {
 
   async function handleSubmit(event) {
     event.preventDefault()
+    if (loading || success) return
     setFeedback(null)
     token.current = resetCode.trim()
     if (!/^[a-f0-9]{64}$/i.test(token.current)) {

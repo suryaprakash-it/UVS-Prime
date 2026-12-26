@@ -5,6 +5,7 @@ import { paymentMode } from './payment-provider.js'
 import { releaseOrderItemStock, reserveOrderItemStock } from './product-inventory.js'
 import { canFulfillCapturedPayment } from './order-lifecycle.js'
 import { enqueuePaymentOutbox, processPaymentOutbox } from './payment-outbox.js'
+import { runInBackground } from './background.js'
 import { persistCapturedPaymentForManualReview } from './payment-capture-recovery.js'
 import { paymentTransaction, paymentTransactionStage } from './payment-diagnostics.js'
 import { safeErrorMetadata } from './safe-log-metadata.js'
@@ -481,7 +482,11 @@ async function handleRazorpayWebhook(request, response, {
       eventId,
       environment,
       client,
+      deliverOutbox: false,
     })
+    if (ingested.result === 'processed' && !ingested.duplicate) {
+      runInBackground('payment.webhook.outbox', () => processPaymentOutbox({ client }))
+    }
     response.status(200).json({
       data: {
         received: true,

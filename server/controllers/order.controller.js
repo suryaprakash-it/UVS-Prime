@@ -671,27 +671,34 @@ async function calculateGroupedShipping(
   pincode,
   client,
   requireConfiguredFee = false,
+  preloadedConfig = undefined,
+  preloadedPolicies = undefined,
 ) {
   const regionCode = shippingRegionCode(state, pincode)
   const vendorIds = [...new Set((items || []).map((item) => item.product?.vendorId).filter(Boolean))]
-  if (typeof client.shippingPolicy?.findMany !== 'function') {
-    const error = new Error('Persisted shipping policies are unavailable.')
-    error.status = 503
-    error.code = 'SHIPPING_POLICIES_UNAVAILABLE'
-    throw error
+  let policies
+  if (preloadedPolicies !== undefined) {
+    policies = preloadedPolicies
+  } else {
+    if (typeof client.shippingPolicy?.findMany !== 'function') {
+      const error = new Error('Persisted shipping policies are unavailable.')
+      error.status = 503
+      error.code = 'SHIPPING_POLICIES_UNAVAILABLE'
+      throw error
+    }
+    policies = await client.shippingPolicy.findMany({
+      where: {
+        status: 'ACTIVE',
+        effectiveAt: { lte: new Date() },
+        OR: [
+          { vendorId: null, policyKey: 'GLOBAL' },
+          ...(vendorIds.length ? [{ vendorId: { in: vendorIds } }] : []),
+        ],
+      },
+      include: { rules: true },
+    })
   }
-  const policies = await client.shippingPolicy.findMany({
-    where: {
-      status: 'ACTIVE',
-      effectiveAt: { lte: new Date() },
-      OR: [
-        { vendorId: null, policyKey: 'GLOBAL' },
-        ...(vendorIds.length ? [{ vendorId: { in: vendorIds } }] : []),
-      ],
-    },
-    include: { rules: true },
-  })
-  const config = await getShippingConfig(client)
+  const config = preloadedConfig ?? await getShippingConfig(client)
   const groups = new Map()
   if (items?.length) {
     for (const item of items) {
@@ -817,7 +824,7 @@ export async function calculateTotals(
     error.status = 400
     throw error
   }
-  const config = await getShippingConfig(client)
+  const config = shippingContext.shippingConfig ?? await getShippingConfig(client)
   const roundedSubtotal = Math.round(subtotal * 100) / 100
   let discount = 0
   let normalizedCoupon = null
@@ -856,6 +863,8 @@ export async function calculateTotals(
     shippingContext.pincode,
     client,
     shippingContext.requireConfiguredFee === true,
+    config,
+    shippingContext.shippingPolicies,
   )
   const shipping = shippingTotals.shipping
   if (paymentMethod === 'cod' && config.codFee === null) {

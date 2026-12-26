@@ -241,6 +241,10 @@ function App() {
   }, [cart])
   const wishlistRef = useRef(wishlist)
   const [catalogue, setCatalogue] = useState(() => demoCatalogueEnabled && !apiConfigured ? demoProducts : [])
+  const catalogueRef = useRef(catalogue)
+  useLayoutEffect(() => {
+    catalogueRef.current = catalogue
+  }, [catalogue])
   const [catalogueStatus, setCatalogueStatus] = useState(apiConfigured ? 'loading' : demoCatalogueEnabled ? 'ready' : 'unavailable')
   const [catalogueError, setCatalogueError] = useState('')
   const [catalogueRetry, setCatalogueRetry] = useState(0)
@@ -507,37 +511,44 @@ function App() {
         localStorage.setItem(CUSTOMER_DATA_OWNER_KEY, pendingOwnerId)
       }
     }
+    const shouldLoadProducts = catalogueRef.current.length === 0
     const [remoteProductsResult, initialCart, initialWishlist] = await Promise.all([
-      getProducts(),
+      shouldLoadProducts ? getProducts() : Promise.resolve(null),
       getCart(),
       getWishlist(),
     ])
     if (demoCatalogActiveRef.current) return
-    const remoteProducts = remoteProductsResult
+    const remoteProducts = remoteProductsResult || catalogueRef.current
     const remoteWishlistIds = new Set(initialWishlist.map((item) => item.id))
-    if (mergeGuestData) {
+    let cartChanged = false
+    if (mergeGuestData && guestCartToMerge.length > 0) {
       await mergeGuestCart(guestCartToMerge, initialCart, {
         addItem: (body) => enqueueCartMutation(() => addCartItem(body)),
         updateItem: (cartItemId, quantity) => enqueueCartMutation(() => updateCartItem(cartItemId, quantity)),
       })
+      cartChanged = true
     }
-    for (const localProductId of mergeGuestData ? wishlistRef.current : []) {
-      if (demoCatalogActiveRef.current) return
-      if (!remoteWishlistIds.has(localProductId)) {
-        await addWishlistItem(localProductId)
-        remoteWishlistIds.add(localProductId)
-      }
+    const wishlistToAdd = mergeGuestData
+      ? wishlistRef.current.filter((id) => !remoteWishlistIds.has(id))
+      : []
+    if (wishlistToAdd.length > 0) {
+      await Promise.all(wishlistToAdd.map((localProductId) => addWishlistItem(localProductId)))
     }
-    const [updatedCart, updatedWishlist] = await Promise.all([getCart(), getWishlist()])
+    const [updatedCart, updatedWishlist] = await Promise.all([
+      cartChanged ? getCart() : Promise.resolve(initialCart),
+      wishlistToAdd.length > 0 ? getWishlist() : Promise.resolve(initialWishlist),
+    ])
     if (demoCatalogActiveRef.current) return
     localStorage.setItem(CUSTOMER_DATA_OWNER_KEY, userId)
     if (mergeGuestData) clearPendingGuestCart()
     applyServerCart(updatedCart)
     applyWishlist(updatedWishlist.map((item) => item.id))
-    setCatalogue(() => {
-      const productsById = new Map([...remoteProducts, ...updatedWishlist].map((product) => [product.id, product]))
-      return [...productsById.values()]
-    })
+    if (remoteProductsResult || wishlistToAdd.length > 0) {
+      setCatalogue(() => {
+        const productsById = new Map([...remoteProducts, ...updatedWishlist].map((product) => [product.id, product]))
+        return [...productsById.values()]
+      })
+    }
   }, [applyServerCart, applyWishlist, enqueueCartMutation])
 
   useEffect(() => {
@@ -1241,11 +1252,23 @@ function App() {
   async function handleAuthenticated({ user, token }) {
     saveAuthToken(token)
     if (apiConfigured) {
-      try {
-        const profile = await getCurrentUser()
-        await syncSignedInData(cartRef.current, profile.id, true)
-        setCurrentUser(profile)
-      } catch (error) {
+      const initialProfile = user?.id && user?.email ? user : await getCurrentUser().catch((error) => {
+        if (error.status === 401) {
+          saveAuthToken(null)
+          if (!localStorage.getItem(CUSTOMER_DATA_OWNER_KEY)) localStorage.setItem(CUSTOMER_DATA_OWNER_KEY, 'unknown')
+          setCurrentUser(null)
+          showNotice('Your session could not be restored. Please sign in again.')
+          navigate('/login')
+          return null
+        }
+        clearForeignCustomerCache(user?.id)
+        showNotice(error.message)
+        return user
+      })
+      if (!initialProfile) return
+      setCurrentUser(initialProfile)
+      setAuthLoading(false)
+      void syncSignedInData(cartRef.current, initialProfile.id, true).catch((error) => {
         if (error.status === 401) {
           saveAuthToken(null)
           if (!localStorage.getItem(CUSTOMER_DATA_OWNER_KEY)) localStorage.setItem(CUSTOMER_DATA_OWNER_KEY, 'unknown')
@@ -1254,12 +1277,12 @@ function App() {
           navigate('/login')
           return
         }
-        clearForeignCustomerCache(user?.id)
         showNotice(error.message)
-        setCurrentUser(user)
-      }
-    } else setCurrentUser(user)
-    setAuthLoading(false)
+      })
+    } else {
+      setCurrentUser(user)
+      setAuthLoading(false)
+    }
     const adminReturnTo = sessionStorage.getItem(ADMIN_RETURN_KEY)
     sessionStorage.removeItem(ADMIN_RETURN_KEY)
     if (isAdminPath(adminReturnTo || '')) {

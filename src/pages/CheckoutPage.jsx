@@ -1,5 +1,5 @@
 import { optimizedImageUrl } from '../data/optimized-image'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getOrCreateCheckoutRequestId, resolveCheckoutTotalsState, resolveCodEligibility, resolvePaymentSelection } from '../checkout-state.js'
 import ConfirmationDialog from '../ConfirmationDialog'
 import { formatPrice } from '../data/storeUtils'
@@ -43,6 +43,8 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
   const [pendingOrderId, setPendingOrderId] = useState('')
   const [retryingPayment, setRetryingPayment] = useState(false)
   const [paymentSession, setPaymentSession] = useState(null)
+  const submitInFlightRef = useRef(false)
+  const optionsCacheRef = useRef(new Map())
   const hasDemoProducts = cart.some(isDemoProduct)
   const demoCheckout = demoMode || hasDemoProducts
   const demoCheckoutView = useMemo(() => calculateDemoCheckout(cart), [cart])
@@ -59,8 +61,10 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
     selectedAddress?.state,
     selectedAddressId,
   ])
-  const codQuote = codQuoteState?.key === codQuoteKey ? codQuoteState : null
   const apiTotals = apiTotalsState?.key === totalsKey ? apiTotalsState.data : null
+  const codQuote = paymentMethod === 'cod'
+    ? (apiTotals ? { key: codQuoteKey, data: apiTotals } : null)
+    : (codQuoteState?.key === codQuoteKey ? codQuoteState : null)
   const totalsError = totalsErrorState?.key === totalsKey ? totalsErrorState.error : ''
   const totalsState = resolveCheckoutTotalsState({
     totals: apiTotals,
@@ -91,13 +95,29 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
   ))
   useEffect(() => {
     if (!apiConfigured || demoCheckout || (deliveryPincode && !/^\d{6}$/.test(deliveryPincode))) return undefined
+    const cacheKey = `${currentUser?.id || 'guest'}|${selectedAddressId}|${deliveryPincode}`
+    const cached = optionsRetry === 0 ? optionsCacheRef.current.get(cacheKey) : null
+    if (cached && (Date.now() - cached.ts) < 15000) {
+      const options = cached.data
+      setPaymentOptions(options)
+      setDeliveryMethod((current) => options.shippingMethods?.includes(current)
+        ? current
+        : options.shippingMethods?.[0] || 'standard')
+      setCourierMethod((current) => options.courierMethods?.includes(current)
+        ? current
+        : options.courierMethods?.[0] || '')
+      setOptionsStatus('ready')
+      return undefined
+    }
+    const controller = new AbortController()
     let active = true
     getCheckoutOptions({
       ...(selectedAddressId ? { addressId: selectedAddressId } : {}),
       ...(deliveryPincode ? { pincode: deliveryPincode } : {}),
-    })
+    }, { signal: controller.signal })
       .then((options) => {
         if (!active) return
+        optionsCacheRef.current.set(cacheKey, { ts: Date.now(), data: options })
         setPaymentOptions(options)
         setDeliveryMethod((current) => options.shippingMethods?.includes(current)
           ? current
@@ -107,69 +127,107 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
           : options.courierMethods?.[0] || '')
         setOptionsStatus('ready')
       })
-      .catch((error) => { if (active) { setOrderError(error.message); setOptionsStatus('error') } })
-    return () => { active = false }
-  }, [apiConfigured, optionsRetry, demoCheckout, selectedAddressId, deliveryPincode])
+      .catch((error) => {
+        if (!active || error?.name === 'AbortError' || controller.signal.aborted) return
+        setOrderError(error.message)
+        setOptionsStatus('error')
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
+  }, [apiConfigured, currentUser?.id, optionsRetry, demoCheckout, selectedAddressId, deliveryPincode])
   useEffect(() => {
     if (!currentUser || !apiConfigured || demoCheckout) return undefined
+    const controller = new AbortController()
     let active = true
-    apiRequest('/addresses')
+    apiRequest('/addresses', { signal: controller.signal, timeoutMs: 15000 })
       .then((data) => {
         if (!active) return
         setAddresses(data)
         setSelectedAddressId(data.find((address) => address.isDefault)?.id || data[0]?.id || '')
         setAddressesStatus('ready')
       })
-      .catch((error) => { if (active) { setOrderError(error.message); setAddressesStatus('error') } })
-    return () => { active = false }
+      .catch((error) => {
+        if (!active || error?.name === 'AbortError' || controller.signal.aborted) return
+        setOrderError(error.message)
+        setAddressesStatus('error')
+      })
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [currentUser, apiConfigured, addressesRetry, demoCheckout])
   useEffect(() => {
-    if (!currentUser || !apiConfigured || demoCheckout) return undefined
+    if (!currentUser
+      || !apiConfigured
+      || demoCheckout
+      || addressesStatus === 'loading'
+      || !/^\d{6}$/.test(deliveryPincode)) return undefined
+    const controller = new AbortController()
     let active = true
-    calculateShipping({
-      deliveryMethod,
-      ...(courierMethod ? { courierMethod } : {}),
-      paymentMethod,
-      ...(coupon ? { couponCode: coupon } : {}),
-      ...(deliveryPincode ? { pincode: deliveryPincode } : {}),
-      ...(selectedAddressId ? { addressId: selectedAddressId } : {}),
-    })
-      .then((totals) => {
-        if (!active) return
-        setApiTotalsState({ key: totalsKey, data: totals })
-        const selectedOption = totals.courierOptions?.find((option) => option.method === courierMethod)
-        if (selectedOption && !selectedOption.serviceable) {
-          const fallback = totals.courierOptions.find((option) => option.serviceable)
-          if (fallback) setCourierMethod(fallback.method)
-        }
-      })
-      .catch((error) => { if (active) setTotalsErrorState({ key: totalsKey, error: error.message }) })
-    return () => { active = false }
-  }, [currentUser, apiConfigured, totalsKey, deliveryMethod, courierMethod, paymentMethod, subtotal, coupon, deliveryPincode, selectedAddressId, totalsRetry, demoCheckout])
+    const timer = window.setTimeout(() => {
+      calculateShipping({
+        deliveryMethod,
+        ...(courierMethod ? { courierMethod } : {}),
+        paymentMethod,
+        ...(coupon ? { couponCode: coupon } : {}),
+        pincode: deliveryPincode,
+        ...(selectedAddressId ? { addressId: selectedAddressId } : {}),
+      }, { signal: controller.signal })
+        .then((totals) => {
+          if (!active) return
+          setApiTotalsState({ key: totalsKey, data: totals })
+          const selectedOption = totals.courierOptions?.find((option) => option.method === courierMethod)
+          if (selectedOption && !selectedOption.serviceable) {
+            const fallback = totals.courierOptions.find((option) => option.serviceable)
+            if (fallback) setCourierMethod(fallback.method)
+          }
+        })
+        .catch((error) => {
+          if (!active || error?.name === 'AbortError' || controller.signal.aborted) return
+          setTotalsErrorState({ key: totalsKey, error: error.message })
+        })
+    }, totalsRetry > 0 ? 0 : 250)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [currentUser, apiConfigured, addressesStatus, totalsKey, deliveryMethod, courierMethod, paymentMethod, subtotal, coupon, deliveryPincode, selectedAddressId, totalsRetry, demoCheckout])
   useEffect(() => {
     if (!currentUser
       || !apiConfigured
       || demoCheckout
       || optionsStatus !== 'ready'
       || !paymentOptions.codAvailable
+      || paymentMethod === 'cod'
       || !/^\d{6}$/.test(deliveryPincode)) return undefined
+    const controller = new AbortController()
     let active = true
-    calculateShipping({
-      deliveryMethod,
-      courierMethod: 'shiprocket',
-      paymentMethod: 'cod',
-      ...(coupon ? { couponCode: coupon } : {}),
-      pincode: deliveryPincode,
-      ...(selectedAddressId ? { addressId: selectedAddressId } : {}),
-    })
-      .then((data) => {
-        if (active) setCodQuoteState({ key: codQuoteKey, data })
-      })
-      .catch((error) => {
-        if (active) setCodQuoteState({ key: codQuoteKey, error: error.message })
-      })
-    return () => { active = false }
-  }, [currentUser, apiConfigured, demoCheckout, optionsStatus, paymentOptions.codAvailable, deliveryMethod, coupon, deliveryPincode, selectedAddressId, codQuoteKey])
+    const timer = window.setTimeout(() => {
+      calculateShipping({
+        deliveryMethod,
+        courierMethod: 'shiprocket',
+        paymentMethod: 'cod',
+        ...(coupon ? { couponCode: coupon } : {}),
+        pincode: deliveryPincode,
+        ...(selectedAddressId ? { addressId: selectedAddressId } : {}),
+      }, { signal: controller.signal })
+        .then((data) => {
+          if (active) setCodQuoteState({ key: codQuoteKey, data })
+        })
+        .catch((error) => {
+          if (!active || error?.name === 'AbortError' || controller.signal.aborted) return
+          setCodQuoteState({ key: codQuoteKey, error: error.message })
+        })
+    }, 250)
+    return () => {
+      active = false
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [currentUser, apiConfigured, demoCheckout, optionsStatus, paymentOptions.codAvailable, paymentMethod, deliveryMethod, coupon, deliveryPincode, selectedAddressId, codQuoteKey])
   const delivery = apiTotals?.shipping
   const discount = apiTotals?.discount ?? 0
   const total = apiTotals?.total ?? null
@@ -242,6 +300,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
         return next.sort((left, right) => Number(right.isDefault) - Number(left.isDefault) || new Date(right.createdAt) - new Date(left.createdAt))
       })
       setSelectedAddressId(saved.id)
+      optionsCacheRef.current.clear()
       setAddressForm(null)
     } catch (error) {
       setAddressError(error.message || 'The address could not be saved. Please try again.')
@@ -389,6 +448,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
         setPendingOrderId('')
         setOrderError('Payment status could not be confirmed. Your order is saved; do not retry yet.')
       }
+      submitInFlightRef.current = false
       setPlacingOrder(false)
       setRetryingPayment(false)
     })
@@ -427,7 +487,8 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
       setOrderError('Demo products cannot retry a payment.')
       return
     }
-    if (!pendingOrderId) return
+    if (!pendingOrderId || submitInFlightRef.current || placingOrder || retryingPayment) return
+    submitInFlightRef.current = true
     setOrderError('')
     setRetryingPayment(true)
     setPlacingOrder(true)
@@ -436,8 +497,11 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
       await openPaymentCheckout(result.payment, pendingOrderId)
     } catch (error) {
       setOrderError(`${error.message}${requestReference(error)}`)
+      submitInFlightRef.current = false
       setPlacingOrder(false)
       setRetryingPayment(false)
+    } finally {
+      submitInFlightRef.current = false
     }
   }
   async function applyCoupon(event) {
@@ -483,6 +547,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
   }
   async function placeOrder(event) {
     event.preventDefault()
+    if (submitInFlightRef.current || placingOrder || retryingPayment) return
     if (demoCheckout || cart.some(isDemoProduct)) {
       setOrderError('DEMO ONLY · Sample products cannot create an order or start a payment.')
       return
@@ -499,6 +564,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
     const data = new FormData(event.currentTarget)
     setOrderError('')
     if (apiConfigured && currentUser) {
+      submitInFlightRef.current = true
       setPlacingOrder(true)
       try {
         let addressId = selectedAddressId
@@ -554,6 +620,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
         if (error.details?.orderId) setPendingOrderId(error.details.orderId)
         setPlacingOrder(false)
       } finally {
+        submitInFlightRef.current = false
         if (paymentMethod === 'cod') setPlacingOrder(false)
       }
       return

@@ -26,6 +26,7 @@ import {
 } from '../payment-provider.js'
 import { releaseExpiredOnlineOrders } from '../maintenance.js'
 import { enqueuePaymentOutbox, processPaymentOutbox } from '../payment-outbox.js'
+import { runInBackground } from '../background.js'
 import { persistCapturedPaymentForManualReview } from '../payment-capture-recovery.js'
 import {
   isIdempotentPaidCallback,
@@ -336,7 +337,7 @@ export function registerOrderOperationRoutes(router, { prisma, authenticate }) {
           return response.json({ data: await refreshOrder(order.id) })
         }
         if (state.result === 'failed') {
-          await processPaymentOutbox()
+          runInBackground('payment.verify.failure.outbox', () => processPaymentOutbox())
           return response.json({ data: await refreshOrder(order.id) })
         }
         if (state.result === 'superseded') {
@@ -487,9 +488,10 @@ export function registerOrderOperationRoutes(router, { prisma, authenticate }) {
           eventType: 'payment_success_shipment',
         })
         return updatedOrder
-      }, { isolationLevel: 'Serializable' })
-      await processPaymentOutbox()
-      response.json({ data: await refreshOrder(updated.id) })
+      }, { isolationLevel: 'Serializable', maxWait: 10000, timeout: 15000 })
+      const refreshed = await refreshOrder(updated.id)
+      runInBackground('payment.verify.outbox', () => processPaymentOutbox())
+      response.json({ data: refreshed })
     } catch (error) {
       if ([
         'PAYMENT_CAPTURE_STOCK_UNAVAILABLE',
@@ -523,7 +525,7 @@ export function registerOrderOperationRoutes(router, { prisma, authenticate }) {
             error: { message: 'The captured payment conflicts with current order evidence and requires manual review.' },
           })
         }
-        await processPaymentOutbox()
+        runInBackground('payment.verify.recovery.outbox', () => processPaymentOutbox())
         return response.json({ data: await refreshOrder(order.id) })
       }
       if (error.code === 'P2034') {
@@ -596,7 +598,7 @@ export function registerOrderOperationRoutes(router, { prisma, authenticate }) {
           error: { message: 'The captured payment conflicts with current order evidence and requires manual review.' },
         })
       }
-      await processPaymentOutbox()
+      runInBackground('payment.failure.recovery.outbox', () => processPaymentOutbox())
       return response.json({ data: await refreshOrder(order.id) })
     }
     if (payment.status === 'authorized') {
@@ -664,7 +666,7 @@ export function registerOrderOperationRoutes(router, { prisma, authenticate }) {
         error: { message: 'Confirmed payment failure conflicts with current order evidence and requires reconciliation.' },
       })
     }
-    await processPaymentOutbox()
+    runInBackground('payment.failure.outbox', () => processPaymentOutbox())
     response.json({ data: await refreshOrder(order.id) })
   }))
   
