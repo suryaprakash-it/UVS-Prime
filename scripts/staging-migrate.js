@@ -11,6 +11,8 @@ import {
   PHASE_TWO_FIRST,
   PHASE_THREE_MIGRATION,
   PHASE_FOUR_MIGRATION,
+  PHASE_FIVE_MIGRATION,
+  PHASE_SIX_MIGRATION,
   resolveStagingTarget,
   runMigrationPhase,
   STAGING_PROJECT_REFERENCE,
@@ -26,6 +28,8 @@ const PREFLIGHT_CONFIRMATION = `I REVIEWED THE READ-ONLY MIGRATION 32 PREFLIGHT 
 const PHASE_TWO_CONFIRMATION = 'APPLY STAGING MIGRATIONS 32-40'
 const PHASE_THREE_CONFIRMATION = `APPLY ONLY STAGING MIGRATION 41: ${PHASE_THREE_MIGRATION}`
 const PHASE_FOUR_CONFIRMATION = `APPLY ONLY STAGING MIGRATION 42: ${PHASE_FOUR_MIGRATION}`
+const PHASE_FIVE_CONFIRMATION = `APPLY ONLY STAGING MIGRATION 43: ${PHASE_FIVE_MIGRATION}`
+const PHASE_SIX_CONFIRMATION = `APPLY ONLY STAGING MIGRATION 44: ${PHASE_SIX_MIGRATION}`
 
 export async function readMigrationNames(migrationsRoot = MIGRATIONS_ROOT) {
   const entries = await readdir(migrationsRoot, { withFileTypes: true })
@@ -155,8 +159,8 @@ function printPhaseOnePause() {
 }
 
 export async function runStagingMigration(phase) {
-  if (!['phase1', 'phase2', 'phase3', 'phase4'].includes(phase)) {
-    throw new Error('Choose phase1, phase2, phase3, or phase4.')
+  if (!['phase1', 'phase2', 'phase3', 'phase4', 'phase5', 'phase6'].includes(phase)) {
+    throw new Error('Choose phase1, phase2, phase3, phase4, phase5, or phase6.')
   }
   assertNonProductionRuntime()
 
@@ -179,18 +183,21 @@ export async function runStagingMigration(phase) {
       `Type "${STAGING_PROJECT_REFERENCE}" to confirm the staging project: `,
       STAGING_PROJECT_REFERENCE,
     )
+    const expectedPhaseConfirmation = phase === 'phase1'
+      ? PHASE_ONE_CONFIRMATION
+      : phase === 'phase2'
+        ? PHASE_TWO_CONFIRMATION
+        : phase === 'phase3'
+          ? PHASE_THREE_CONFIRMATION
+          : phase === 'phase4'
+            ? PHASE_FOUR_CONFIRMATION
+            : phase === 'phase5'
+              ? PHASE_FIVE_CONFIRMATION
+              : PHASE_SIX_CONFIRMATION
     const phaseConfirmed = await askForConfirmation(
       prompt,
-      `Type "${phase === 'phase1'
-        ? PHASE_ONE_CONFIRMATION
-        : phase === 'phase2'
-          ? PHASE_TWO_CONFIRMATION
-          : phase === 'phase3' ? PHASE_THREE_CONFIRMATION : PHASE_FOUR_CONFIRMATION}" to authorize this phase: `,
-      phase === 'phase1'
-        ? PHASE_ONE_CONFIRMATION
-        : phase === 'phase2'
-          ? PHASE_TWO_CONFIRMATION
-          : phase === 'phase3' ? PHASE_THREE_CONFIRMATION : PHASE_FOUR_CONFIRMATION,
+      `Type "${expectedPhaseConfirmation}" to authorize this phase: `,
+      expectedPhaseConfirmation,
     )
     const preflightConfirmed = phase === 'phase2'
       ? await askForConfirmation(
@@ -234,7 +241,7 @@ async function main() {
     await runStagingMigration(process.argv[2])
   } catch (error) {
     const message = typeof error?.message === 'string'
-      && (/^(DIRECT_URL|Production runtime|Staging project|Explicit migration|Migration 32|The local migration|The migration ledger|Phase 1|Phase 2|Phase 3|Phase 4|Choose phase)/.test(error.message)
+      && (/^(DIRECT_URL|Production runtime|Staging project|Explicit migration|Migration 32|The local migration|The migration ledger|Phase 1|Phase 2|Phase 3|Phase 4|Phase 5|Phase 6|Choose phase)/.test(error.message)
         || /^Prisma migration process (could not start|failed with exit code \d+\.)$/.test(error.message))
       ? error.message
       : 'An unexpected error occurred; connection details were not printed. Inspect the migration ledger read-only before retrying.'

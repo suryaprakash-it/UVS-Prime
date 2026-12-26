@@ -12,6 +12,10 @@ import {
   assertPhaseThreeComplete,
   assertPhaseFourMayRun,
   assertPhaseFourComplete,
+  assertPhaseFiveMayRun,
+  assertPhaseFiveComplete,
+  assertPhaseSixMayRun,
+  assertPhaseSixComplete,
   assertPhaseTwoMayRun,
   CURRENT_MIGRATION_NAMES,
   EXPECTED_MIGRATION_NAMES,
@@ -19,6 +23,10 @@ import {
   PHASE_THREE_MIGRATION,
   PHASE_THREE_MIGRATION_NAMES,
   PHASE_FOUR_MIGRATION,
+  PHASE_FOUR_MIGRATION_NAMES,
+  PHASE_FIVE_MIGRATION,
+  PHASE_FIVE_MIGRATION_NAMES,
+  PHASE_SIX_MIGRATION,
   PHASE_TWO_FIRST,
   resolveStagingTarget,
   runMigrationPhase,
@@ -46,12 +54,14 @@ test('phase boundary is the actual ordered migration 31/32 pair', async () => {
     .sort()
 
   assert.deepEqual(names, CURRENT_MIGRATION_NAMES)
-  assert.equal(names.length, 42)
+  assert.equal(names.length, 44)
   assert.equal(names[25], '20261114121500_catalog_performance_indexes')
   assert.equal(names[30], PHASE_ONE_CUTOFF)
   assert.equal(names[31], PHASE_TWO_FIRST)
   assert.equal(names[40], PHASE_THREE_MIGRATION)
   assert.equal(names[41], PHASE_FOUR_MIGRATION)
+  assert.equal(names[42], PHASE_FIVE_MIGRATION)
+  assert.equal(names[43], PHASE_SIX_MIGRATION)
   assert.equal(PHASE_ONE_CUTOFF, '20261116152200_vendor_payout')
 })
 
@@ -78,6 +88,8 @@ test('staging target accepts only the confirmed direct or Supabase pooler refere
 
 test('migration plan fails closed if the ordered local migration set changes', () => {
   assert.deepEqual(validateMigrationNames(EXPECTED_MIGRATION_NAMES), EXPECTED_MIGRATION_NAMES)
+  assert.deepEqual(validateMigrationNames(PHASE_FOUR_MIGRATION_NAMES), PHASE_FOUR_MIGRATION_NAMES)
+  assert.deepEqual(validateMigrationNames(PHASE_FIVE_MIGRATION_NAMES), PHASE_FIVE_MIGRATION_NAMES)
   assert.deepEqual(validateMigrationNames(CURRENT_MIGRATION_NAMES), CURRENT_MIGRATION_NAMES)
   assert.throws(
     () => validateMigrationNames([...CURRENT_MIGRATION_NAMES.slice(0, -1), 'unreviewed_migration']),
@@ -232,16 +244,16 @@ test('phase four requires the exact clean 41-migration Staging ledger', async ()
   let deployCalls = 0
   const base = {
     phase: 'phase4',
-    names: [...CURRENT_MIGRATION_NAMES],
+    names: [...PHASE_FOUR_MIGRATION_NAMES],
     ledger: appliedRows(PHASE_THREE_MIGRATION_NAMES),
-    readLedger: async () => appliedRows(CURRENT_MIGRATION_NAMES),
+    readLedger: async () => appliedRows(PHASE_FOUR_MIGRATION_NAMES),
     deploy: async () => { deployCalls += 1 },
     targetConfirmed: true,
     phaseConfirmed: true,
   }
 
   assert.throws(
-    () => assertPhaseFourMayRun(appliedRows(EXPECTED_MIGRATION_NAMES), CURRENT_MIGRATION_NAMES),
+    () => assertPhaseFourMayRun(appliedRows(EXPECTED_MIGRATION_NAMES), PHASE_FOUR_MIGRATION_NAMES),
     /exactly migrations 1–41 applied/,
   )
   await assert.rejects(
@@ -253,7 +265,7 @@ test('phase four requires the exact clean 41-migration Staging ledger', async ()
     /Explicit migration phase approval is required/,
   )
   await assert.rejects(
-    runMigrationPhase({ ...base, ledger: appliedRows(CURRENT_MIGRATION_NAMES) }),
+    runMigrationPhase({ ...base, ledger: appliedRows(PHASE_FOUR_MIGRATION_NAMES) }),
     /exactly migrations 1–41 applied/,
   )
   assert.equal(deployCalls, 0)
@@ -264,6 +276,104 @@ test('phase four deploys only the free-delivery snapshot migration and verifies 
   let deployArgument
   const result = await runMigrationPhase({
     phase: 'phase4',
+    names: [...PHASE_FOUR_MIGRATION_NAMES],
+    ledger,
+    readLedger: async () => ledger,
+    deploy: async (selected) => {
+      deployArgument = selected
+      ledger = appliedRows(PHASE_FOUR_MIGRATION_NAMES)
+    },
+    targetConfirmed: true,
+    phaseConfirmed: true,
+  })
+
+  assert.deepEqual(deployArgument, [PHASE_FOUR_MIGRATION])
+  assert.equal(result.paused, false)
+  assert.equal(result.appliedThrough, PHASE_FOUR_MIGRATION)
+  assert.doesNotThrow(() => assertPhaseFourComplete(ledger))
+})
+
+test('phase five requires the exact clean 42-migration Staging ledger and deploys only RLS migration', async () => {
+  let deployCalls = 0
+  const base = {
+    phase: 'phase5',
+    names: [...CURRENT_MIGRATION_NAMES],
+    ledger: appliedRows(PHASE_FOUR_MIGRATION_NAMES),
+    readLedger: async () => appliedRows(PHASE_FIVE_MIGRATION_NAMES),
+    deploy: async () => { deployCalls += 1 },
+    targetConfirmed: true,
+    phaseConfirmed: true,
+  }
+
+  assert.throws(
+    () => assertPhaseFiveMayRun(appliedRows(PHASE_THREE_MIGRATION_NAMES), CURRENT_MIGRATION_NAMES),
+    /exactly migrations 1–42 applied/,
+  )
+  await assert.rejects(
+    runMigrationPhase({ ...base, targetConfirmed: false }),
+    /project confirmation is required/,
+  )
+  await assert.rejects(
+    runMigrationPhase({ ...base, phaseConfirmed: false }),
+    /Explicit migration phase approval is required/,
+  )
+  assert.equal(deployCalls, 0)
+
+  let ledger = appliedRows(PHASE_FOUR_MIGRATION_NAMES)
+  let deployArgument
+  const result = await runMigrationPhase({
+    phase: 'phase5',
+    names: [...CURRENT_MIGRATION_NAMES],
+    ledger,
+    readLedger: async () => ledger,
+    deploy: async (selected) => {
+      deployArgument = selected
+      ledger = appliedRows(PHASE_FIVE_MIGRATION_NAMES)
+    },
+    targetConfirmed: true,
+    phaseConfirmed: true,
+  })
+
+  assert.deepEqual(deployArgument, [PHASE_FIVE_MIGRATION])
+  assert.equal(result.paused, false)
+  assert.equal(result.appliedThrough, PHASE_FIVE_MIGRATION)
+  assert.doesNotThrow(() => assertPhaseFiveComplete(ledger))
+})
+
+test('phase six requires the exact clean 43-migration Staging ledger and deploys only privilege revocation migration', async () => {
+  let deployCalls = 0
+  const base = {
+    phase: 'phase6',
+    names: [...CURRENT_MIGRATION_NAMES],
+    ledger: appliedRows(PHASE_FIVE_MIGRATION_NAMES),
+    readLedger: async () => appliedRows(CURRENT_MIGRATION_NAMES),
+    deploy: async () => { deployCalls += 1 },
+    targetConfirmed: true,
+    phaseConfirmed: true,
+  }
+
+  assert.throws(
+    () => assertPhaseSixMayRun(appliedRows(PHASE_FOUR_MIGRATION_NAMES), CURRENT_MIGRATION_NAMES),
+    /exactly migrations 1–43 applied/,
+  )
+  await assert.rejects(
+    runMigrationPhase({ ...base, targetConfirmed: false }),
+    /project confirmation is required/,
+  )
+  await assert.rejects(
+    runMigrationPhase({ ...base, phaseConfirmed: false }),
+    /Explicit migration phase approval is required/,
+  )
+  await assert.rejects(
+    runMigrationPhase({ ...base, ledger: appliedRows(CURRENT_MIGRATION_NAMES) }),
+    /exactly migrations 1–43 applied/,
+  )
+  assert.equal(deployCalls, 0)
+
+  let ledger = appliedRows(PHASE_FIVE_MIGRATION_NAMES)
+  let deployArgument
+  const result = await runMigrationPhase({
+    phase: 'phase6',
     names: [...CURRENT_MIGRATION_NAMES],
     ledger,
     readLedger: async () => ledger,
@@ -275,10 +385,10 @@ test('phase four deploys only the free-delivery snapshot migration and verifies 
     phaseConfirmed: true,
   })
 
-  assert.deepEqual(deployArgument, [PHASE_FOUR_MIGRATION])
+  assert.deepEqual(deployArgument, [PHASE_SIX_MIGRATION])
   assert.equal(result.paused, false)
-  assert.equal(result.appliedThrough, PHASE_FOUR_MIGRATION)
-  assert.doesNotThrow(() => assertPhaseFourComplete(ledger))
+  assert.equal(result.appliedThrough, PHASE_SIX_MIGRATION)
+  assert.doesNotThrow(() => assertPhaseSixComplete(ledger))
 })
 
 async function sha256File(filePath) {
@@ -291,6 +401,8 @@ test('deployWithPrisma creates an isolated exact snapshot with matching checksum
     { label: 'phase2', selected: CURRENT_MIGRATION_NAMES.slice(0, 40) },
     { label: 'phase3', selected: [PHASE_THREE_MIGRATION] },
     { label: 'phase4', selected: [PHASE_FOUR_MIGRATION] },
+    { label: 'phase5', selected: [PHASE_FIVE_MIGRATION] },
+    { label: 'phase6', selected: [PHASE_SIX_MIGRATION] },
   ]
 
   for (const { label, selected } of cases) {
@@ -319,10 +431,12 @@ test('deployWithPrisma creates an isolated exact snapshot with matching checksum
       },
     })
 
-    // Ensure Phase 2 never exposes migrations 41 or 42.
+    // Ensure Phase 2 never exposes migrations 41–44.
     if (label === 'phase2') {
       assert.equal(seenEntries.includes(PHASE_THREE_MIGRATION), false)
       assert.equal(seenEntries.includes(PHASE_FOUR_MIGRATION), false)
+      assert.equal(seenEntries.includes(PHASE_FIVE_MIGRATION), false)
+      assert.equal(seenEntries.includes(PHASE_SIX_MIGRATION), false)
     }
 
     await assert.rejects(() => access(seenMigrationPath))
