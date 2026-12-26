@@ -1294,6 +1294,11 @@ export function createOrderController({ prisma }) {
             include: includeOrderItems,
           })
           if (duplicate) {
+            if (duplicate.paymentMethod !== input.paymentMethod) {
+              const error = new Error('This checkout request was already used for a different payment method.')
+              error.status = 409
+              throw error
+            }
             if (duplicate.courierMethod && duplicate.courierMethod !== courierMethod) {
               const error = new Error('This checkout request was already used for a different courier method.')
               error.status = 409
@@ -1496,7 +1501,15 @@ export function createOrderController({ prisma }) {
             where: { userId: request.user.id, checkoutRequestId: input.requestId },
             include: includeOrderItems,
           })
-          if (duplicate) return response.json({ data: { order: serializeCustomerOrder(duplicate), payment: null } })
+          if (duplicate) {
+            if (duplicate.paymentMethod !== input.paymentMethod) {
+              return response.status(409).json({ error: { message: 'This checkout request was already used for a different payment method.' } })
+            }
+            if (duplicate.courierMethod && duplicate.courierMethod !== courierMethod) {
+              return response.status(409).json({ error: { message: 'This checkout request was already used for a different courier method.' } })
+            }
+            return response.json({ data: { order: serializeCustomerOrder(duplicate), payment: null } })
+          }
         }
         throw error
       }

@@ -1,6 +1,6 @@
 import { optimizedImageUrl } from '../data/optimized-image'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { resolveCheckoutTotalsState, resolveCodEligibility, resolvePaymentSelection } from '../checkout-state.js'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { getOrCreateCheckoutRequestId, resolveCheckoutTotalsState, resolveCodEligibility, resolvePaymentSelection } from '../checkout-state.js'
 import ConfirmationDialog from '../ConfirmationDialog'
 import { formatPrice } from '../data/storeUtils'
 import { isDemoProduct } from '../data/demo-catalogue'
@@ -13,15 +13,6 @@ import BrandLogo from '../BrandLogo'
 import { PageLink, PageHeading, EmptyState } from './PageLayout'
 import { AddressForm } from './AddressForm'
 import { loadRazorpayCheckout } from './paymentDialog'
-
-function getCheckoutRequestId() {
-  const key = 'uvsprime_checkout_request_id'
-  const existing = sessionStorage.getItem(key)
-  if (existing && /^[0-9a-f-]{36}$/i.test(existing)) return existing
-  const requestId = crypto.randomUUID()
-  sessionStorage.setItem(key, requestId)
-  return requestId
-}
 
 export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMode = false, onUpdateQuantity, onRemove, onOrderCreated, navigate }) {
   const [coupon, setCoupon] = useState('')
@@ -52,7 +43,6 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
   const [pendingOrderId, setPendingOrderId] = useState('')
   const [retryingPayment, setRetryingPayment] = useState(false)
   const [paymentSession, setPaymentSession] = useState(null)
-  const checkoutRequestId = useRef(getCheckoutRequestId())
   const hasDemoProducts = cart.some(isDemoProduct)
   const demoCheckout = demoMode || hasDemoProducts
   const demoCheckoutView = useMemo(() => calculateDemoCheckout(cart), [cart])
@@ -199,6 +189,7 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
     const selection = resolvePaymentSelection(paymentMethod, 'confirm-cod', paymentOptions.onlinePaymentAvailable)
     setCodConfirmationOpen(selection.codConfirmationOpen)
     setOrderError('')
+    setPendingOrderId('')
     setCourierMethod('shiprocket')
     setPaymentMethod(selection.paymentMethod)
   }, [codEligibility.eligible, codEligibility.reason, paymentMethod, paymentOptions.onlinePaymentAvailable])
@@ -534,7 +525,11 @@ export default function CheckoutPage({ cart, currentUser, apiConfigured, demoMod
           deliveryMethod,
           ...(courierMethod ? { courierMethod } : {}),
           paymentMethod,
-          requestId: checkoutRequestId.current,
+          requestId: getOrCreateCheckoutRequestId(sessionStorage, {
+            paymentMethod,
+            courierMethod,
+            cart,
+          }),
           ...(coupon ? { couponCode: coupon } : {}),
         })
         if (paymentMethod === 'online') {

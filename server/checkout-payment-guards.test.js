@@ -542,3 +542,177 @@ test('duplicate checkout cannot reopen an unknown payment attempt', async (conte
   assert.match(response.payload.error.message, /manual reconciliation/)
   assert.equal(response.payload.data, undefined)
 })
+
+test('same checkout request ID is rejected across payment methods (409) while separate request IDs allow COD <-> Online', async (context) => {
+  configureRazorpayTest(context)
+  process.env.COD_ENABLED = 'true'
+  process.env.SHIPPING_MODE = 'mock'
+  const orders = new Map()
+  const controller = createOrderController({
+    prisma: {
+      paymentDataEnvironment: { findUnique: async () => ({ environment: 'test' }) },
+      order: {
+        findFirst: async ({ where }) => orders.get(`${where.userId}:${where.checkoutRequestId}`) || null,
+      },
+      paymentAttempt: {
+        findFirst: async () => null,
+      },
+    },
+  })
+
+  // Seed an existing COD order under requestId-1
+  const codRequestId = '11111111-1111-4111-8111-111111111111'
+  orders.set(`customer-1:${codRequestId}`, {
+    id: 'order-cod-1',
+    orderNumber: 'UVS-COD-1',
+    userId: 'customer-1',
+    checkoutRequestId: codRequestId,
+    paymentMethod: 'cod',
+    courierMethod: 'shiprocket',
+    paymentStatus: 'pending',
+    status: 'confirmed',
+    total: 500,
+    items: [],
+  })
+
+  // Reusing the COD requestId for online fails with 409 (guard preserved).
+  const mismatchOnline = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod: 'online',
+      requestId: codRequestId,
+    },
+  }, mismatchOnline)
+  assert.equal(mismatchOnline.statusCode, 409)
+  assert.match(mismatchOnline.payload.error.message, /different payment method/)
+
+  // Double-submitting the SAME COD requestId returns the existing single COD order.
+  const duplicateCod = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod: 'cod',
+      requestId: codRequestId,
+    },
+  }, duplicateCod)
+  assert.equal(duplicateCod.statusCode, 200)
+  assert.equal(duplicateCod.payload.data.order.id, 'order-cod-1')
+
+  // Seed an existing Online order under requestId-2
+  const onlineRequestId = '22222222-2222-4222-8222-222222222222'
+  orders.set(`customer-1:${onlineRequestId}`, {
+    id: 'order-online-1',
+    orderNumber: 'UVS-ONLINE-1',
+    userId: 'customer-1',
+    checkoutRequestId: onlineRequestId,
+    paymentMethod: 'online',
+    courierMethod: 'shiprocket',
+    paymentStatus: 'processing',
+    status: 'pending',
+    total: 500,
+    items: [],
+  })
+
+  // Reusing the Online requestId for COD fails with 409 (guard preserved).
+  const mismatchCod = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod: 'cod',
+      requestId: onlineRequestId,
+    },
+  }, mismatchCod)
+  assert.equal(mismatchCod.statusCode, 409)
+  assert.match(mismatchCod.payload.error.message, /different payment method/)
+})
+
+test('double-submit same online request ID returns existing order and retries after failed payment without duplicating', async (context) => {
+  configureRazorpayTest(context)
+  const onlineRequestId = '33333333-3333-4333-8333-333333333333'
+  let attemptStatus = 'created'
+  let orderCreates = 0
+  const existingOrder = {
+    id: 'order-online-retry',
+    orderNumber: 'UVS-ONLINE-RETRY',
+    userId: 'customer-1',
+    checkoutRequestId: onlineRequestId,
+    paymentMethod: 'online',
+    courierMethod: 'shiprocket',
+    paymentStatus: 'processing',
+    status: 'pending',
+    total: 4499,
+    items: [],
+  }
+  const controller = createOrderController({
+    prisma: {
+      paymentDataEnvironment: { findUnique: async () => ({ environment: 'test' }) },
+      order: {
+        findFirst: async () => existingOrder,
+        create: async () => { orderCreates += 1; throw new Error('Should not create duplicate order') },
+      },
+      paymentAttempt: {
+        findFirst: async () => ({
+          id: 'attempt-1',
+          provider: 'razorpay',
+          providerEnvironment: 'test',
+          captureMode: 'automatic',
+          gatewayOrderId: 'order_existing_rzp',
+          amount: 449900,
+          currency: 'INR',
+          status: attemptStatus,
+        }),
+      },
+    },
+  })
+
+  // Double-submit while attempt is still created returns the same Razorpay order payload.
+  const firstRetry = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod: 'online',
+      requestId: onlineRequestId,
+    },
+  }, firstRetry)
+  assert.equal(firstRetry.statusCode, 200)
+  assert.equal(firstRetry.payload.data.order.id, existingOrder.id)
+  assert.equal(firstRetry.payload.data.payment.razorpayOrderId, 'order_existing_rzp')
+  assert.equal(orderCreates, 0)
+
+  // After a failed attempt, resubmitting the same requestId returns retryPayment: true without creating a second order.
+  attemptStatus = 'failed'
+  const retryAfterFailure = responseStub()
+  await controller.placeOrder({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod: 'online',
+      requestId: onlineRequestId,
+    },
+  }, retryAfterFailure)
+  assert.equal(retryAfterFailure.statusCode, 200)
+  assert.equal(retryAfterFailure.payload.data.order.id, existingOrder.id)
+  assert.equal(retryAfterFailure.payload.data.retryPayment, true)
+  assert.equal(retryAfterFailure.payload.data.payment, null)
+  assert.equal(orderCreates, 0)
+})
