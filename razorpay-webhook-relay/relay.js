@@ -75,8 +75,117 @@ async function readLimitedBody(request) {
   return Buffer.concat(chunks, size)
 }
 
+const MAX_DIAGNOSTIC_BYTES = 4096
+const MAX_DIAGNOSTIC_CODE_LENGTH = 80
+const MAX_DIAGNOSTIC_MESSAGE_LENGTH = 160
+
 function safeLog(logger, event, details = {}) {
   logger(event, details)
+}
+
+function sanitizeDiagnosticText(value, maxLength, sensitiveValues = []) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  let text = String(value)
+    .replace(/\p{Cc}+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!text) return null
+
+  for (const sensitive of sensitiveValues) {
+    if (typeof sensitive === 'string' && sensitive.length >= 4) {
+      text = text.split(sensitive).join('[redacted]')
+    }
+  }
+  text = text
+    .replace(/Bearer\s+\S+/gi, 'Bearer [redacted]')
+    .replace(/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?/g, '[redacted-token]')
+    .replace(/\b[a-f0-9]{32,}\b/gi, '[redacted]')
+    .replace(/([?&][^=\s"'&]+)=[^\s"'&]*/g, '$1=[redacted]')
+
+  return text.length > maxLength ? `${text.slice(0, maxLength)}...` : text
+}
+
+async function readDiagnosticPreview(response) {
+  if (!response?.body) return ''
+  const reader = response.body.getReader()
+  const chunks = []
+  let size = 0
+
+  try {
+    while (size < MAX_DIAGNOSTIC_BYTES) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const remaining = MAX_DIAGNOSTIC_BYTES - size
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value
+      chunks.push(Buffer.from(slice))
+      size += slice.byteLength
+      if (value.byteLength > remaining) break
+    }
+  } finally {
+    try {
+      await reader.cancel()
+    } catch {
+      // Best-effort cancellation of diagnostic preview stream.
+    }
+    reader.releaseLock()
+  }
+
+  return Buffer.concat(chunks, size).toString('utf8')
+}
+
+async function readUpstreamDiagnostics(upstream, sensitiveValues) {
+  const details = {
+    xVercelError: null,
+    errorCode: null,
+    errorMessage: null,
+  }
+
+  try {
+    const rawHeaderError = upstream.headers?.get?.('x-vercel-error')
+    details.xVercelError = sanitizeDiagnosticText(rawHeaderError, MAX_DIAGNOSTIC_CODE_LENGTH, sensitiveValues)
+
+    const contentType = (upstream.headers?.get?.('content-type') || '').toLowerCase()
+    const preview = await readDiagnosticPreview(upstream)
+    if (!preview) return details
+
+    if (contentType.includes('json') || preview.trimStart().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(preview)
+        const errorObj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error) ? parsed.error : parsed)
+          : null
+        if (errorObj) {
+          details.errorCode = sanitizeDiagnosticText(errorObj.code, MAX_DIAGNOSTIC_CODE_LENGTH, sensitiveValues)
+          details.errorMessage = sanitizeDiagnosticText(errorObj.message, MAX_DIAGNOSTIC_MESSAGE_LENGTH, sensitiveValues)
+        }
+        return details
+      } catch {
+        // Fall through to bounded pattern extraction for truncated or non-JSON bodies.
+      }
+    }
+
+    const codeMatch = preview.match(/\b(?:TRUSTED_SOURCES_[A-Z0-9_]+|DEPLOYMENT_[A-Z0-9_]+|VERCEL_[A-Z0-9_]+)\b/)
+    if (codeMatch) {
+      details.errorCode = sanitizeDiagnosticText(codeMatch[0], MAX_DIAGNOSTIC_CODE_LENGTH, sensitiveValues)
+    }
+
+    if (contentType.includes('html') || /^\s*<!doctype|^\s*<html/i.test(preview)) {
+      const titleMatch = preview.match(/<title[^>]*>([\s\S]*?)<\/title>/i)
+      if (titleMatch) {
+        details.errorMessage = sanitizeDiagnosticText(
+          titleMatch[1].replace(/<[^>]*>/g, ' '),
+          MAX_DIAGNOSTIC_MESSAGE_LENGTH,
+          sensitiveValues,
+        )
+      }
+    } else if (contentType.includes('text/plain')) {
+      details.errorMessage = sanitizeDiagnosticText(preview, MAX_DIAGNOSTIC_MESSAGE_LENGTH, sensitiveValues)
+    }
+  } catch {
+    // Diagnostics must never affect the retryable webhook response.
+  }
+
+  return details
 }
 
 export function isAllowedDestination(destination) {
@@ -187,9 +296,15 @@ export function createWebhookRelayHandler({
     }
 
     if (!upstream.ok) {
+      const diagnostics = await readUpstreamDiagnostics(upstream, [
+        env.RAZORPAY_TEST_WEBHOOK_SECRET,
+        oidcToken,
+        signature,
+      ])
       safeLog(logger, 'razorpay_relay.forward_failed', {
         reason: 'upstream_rejected',
         status: Number.isInteger(upstream.status) ? upstream.status : null,
+        ...diagnostics,
       })
       return jsonResponse(503, { error: 'relay_unavailable' })
     }

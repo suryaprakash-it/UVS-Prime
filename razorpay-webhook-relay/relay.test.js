@@ -49,6 +49,8 @@ function createHandler({
   forwarded = [],
   logs = [],
   upstreamStatus = 200,
+  upstreamBody = '',
+  upstreamHeaders = {},
   fetchError,
   timeoutMs,
 } = {}) {
@@ -60,7 +62,7 @@ function createHandler({
     fetchImpl: async (url, options) => {
       forwarded.push({ url, options })
       if (fetchError) throw fetchError
-      return new Response('', { status: upstreamStatus })
+      return new Response(upstreamBody, { status: upstreamStatus, headers: upstreamHeaders })
     },
   })
 }
@@ -202,8 +204,55 @@ test('forwarding failures return a retryable response and log no sensitive value
 })
 
 test('upstream rejection and OIDC failure remain retryable without exposing details', async () => {
-  const rejected = createHandler({ upstreamStatus: 403 })
-  assert.equal((await rejected(requestFor(capturedEvent()))).status, 503)
+  const rejectLogs = []
+  const body = capturedEvent()
+  const sig = signatureFor(body)
+  const fakeJwt = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.signaturepart'
+  const rejected = createHandler({
+    logs: rejectLogs,
+    upstreamStatus: 403,
+    upstreamHeaders: {
+      'content-type': 'application/json',
+      'x-vercel-error': 'TRUSTED_SOURCES_ENVIRONMENT_MISMATCH',
+    },
+    upstreamBody: JSON.stringify({
+      error: {
+        code: 'TRUSTED_SOURCES_ENVIRONMENT_MISMATCH',
+        message: `Access denied for ${secret} token ${oidcToken} sig ${sig} jwt ${fakeJwt} ` + 'x'.repeat(240),
+        extra: 'must-not-be-logged',
+      },
+      payload: { secret: 'must-not-be-logged' },
+    }),
+  })
+  assert.equal((await rejected(requestFor(body))).status, 503)
+  assert.equal(rejectLogs.length, 1)
+  assert.equal(rejectLogs[0][0], 'razorpay_relay.forward_failed')
+  assert.equal(rejectLogs[0][1].reason, 'upstream_rejected')
+  assert.equal(rejectLogs[0][1].status, 403)
+  assert.equal(rejectLogs[0][1].xVercelError, 'TRUSTED_SOURCES_ENVIRONMENT_MISMATCH')
+  assert.equal(rejectLogs[0][1].errorCode, 'TRUSTED_SOURCES_ENVIRONMENT_MISMATCH')
+  assert.ok(rejectLogs[0][1].errorMessage.endsWith('...'))
+  assert.ok(rejectLogs[0][1].errorMessage.length <= 163)
+  const serialized = JSON.stringify(rejectLogs)
+  for (const privateValue of [secret, oidcToken, sig, fakeJwt, 'must-not-be-logged', eventId]) {
+    assert.equal(serialized.includes(privateValue), false)
+  }
+
+  const htmlLogs = []
+  const htmlRejected = createHandler({
+    logs: htmlLogs,
+    upstreamStatus: 403,
+    upstreamHeaders: {
+      'content-type': 'text/html; charset=utf-8',
+      'x-vercel-error': 'FORBIDDEN',
+    },
+    upstreamBody: '<!doctype html><html><head><title>Authentication Required</title></head><body>TRUSTED_SOURCES_UNAUTHORIZED private html</body></html>',
+  })
+  assert.equal((await htmlRejected(requestFor(body))).status, 503)
+  assert.equal(htmlLogs[0][1].xVercelError, 'FORBIDDEN')
+  assert.equal(htmlLogs[0][1].errorCode, 'TRUSTED_SOURCES_UNAUTHORIZED')
+  assert.equal(htmlLogs[0][1].errorMessage, 'Authentication Required')
+  assert.equal(JSON.stringify(htmlLogs).includes('private html'), false)
 
   const logs = []
   const noToken = createWebhookRelayHandler({
