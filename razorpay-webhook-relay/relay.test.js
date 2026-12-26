@@ -6,6 +6,7 @@ import {
   isAllowedDestination,
   MAX_BODY_BYTES,
   PREVIEW_WEBHOOK_TARGET,
+  UPSTREAM_TIMEOUT_MS,
 } from './relay.js'
 
 const secret = 'unit-test-webhook-secret'
@@ -267,6 +268,7 @@ test('upstream rejection and OIDC failure remain retryable without exposing deta
 })
 
 test('upstream timeouts abort forwarding and return a retryable response', async () => {
+  assert.equal(UPSTREAM_TIMEOUT_MS, 25000)
   const handler = createWebhookRelayHandler({
     env,
     getOidcToken: async () => oidcToken,

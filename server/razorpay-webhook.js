@@ -339,7 +339,7 @@ export async function processRazorpayWebhookEvent(eventRecord, environment, clie
       }
       await setEventState(tx, eventRecord.id, 'processed', null, new Date())
       return 'processed'
-    }, { isolationLevel: 'Serializable' })
+    }, { isolationLevel: 'Serializable', maxWait: 10000, timeout: 15000 })
   } catch (error) {
     if (!['PAYMENT_CAPTURE_STOCK_UNAVAILABLE', 'PAYMENT_CAPTURE_STATE_REVIEW_REQUIRED'].includes(error.code)) throw error
     const recovery = await persistCapturedPaymentForManualReview({

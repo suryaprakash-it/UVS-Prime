@@ -203,9 +203,11 @@ function paymentStateStore({ failTransactions = 0 } = {}) {
   const events = new Map()
   const outbox = new Map()
   let transactionCount = 0
+  const transactionOptions = []
   const client = {
     $queryRaw: async () => [],
-    $transaction: async (callback) => {
+    $transaction: async (callback, options) => {
+      transactionOptions.push(options)
       transactionCount += 1
       if (transactionCount <= failTransactions) {
         throw Object.assign(new Error('synthetic transaction failure'), { code: 'P2028' })
@@ -259,7 +261,7 @@ function paymentStateStore({ failTransactions = 0 } = {}) {
     },
     coupon: { updateMany: async () => ({ count: 0 }) },
   }
-  return { client, attempt, order, events, outbox }
+  return { client, attempt, order, events, outbox, transactionOptions }
 }
 
 test('identical processed webhook event is deduplicated without replay', async () => {
@@ -307,6 +309,10 @@ test('webhook transaction failures remain retryable without duplicate payment ef
   assert.equal(store.order.paymentStatus, 'paid')
   assert.equal(store.order.razorpayPaymentId, 'pay_test')
   assert.equal([...store.outbox.values()].filter((item) => item.eventType === 'payment_success_shipment').length, 1)
+  assert.deepEqual(store.transactionOptions, [
+    { isolationLevel: 'Serializable', maxWait: 10000, timeout: 15000 },
+    { isolationLevel: 'Serializable', maxWait: 10000, timeout: 15000 },
+  ])
 })
 
 test('authorized webhook stays unpaid, unconfirmed, and creates no fulfillment events', async () => {
