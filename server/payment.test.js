@@ -213,29 +213,94 @@ test('Test order lookup rejects Live mode, malformed identifiers, and conflictin
   assert.equal(providerCalls, 0)
 })
 
-test('Razorpay order creation classifies non-2xx responses as uncertain', async (context) => {
+test('Razorpay order creation classifies 400/401 as definitive rejection with redacted diagnostics and 5xx as uncertain', async (context) => {
   savePaymentConfiguration(context)
   configureTestRazorpay()
   const originalFetch = globalThis.fetch
   const originalConsoleError = console.error
-  const messages = []
+  const logged = []
   context.after(() => {
     globalThis.fetch = originalFetch
     console.error = originalConsoleError
   })
-  const privateDetail = 'synthetic-provider-response-detail'
-  console.error = (...args) => messages.push(args.join(' '))
+  console.error = (...args) => logged.push(args)
 
-  for (const status of [400, 503]) {
+  // HTTP 400 validation rejection -> RAZORPAY_PROVIDER_REJECTED (not unknown), redacted metadata logged.
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: {
+      code: 'BAD_REQUEST_ERROR',
+      reason: 'input_validation_failed',
+      field: 'amount',
+      step: 'order_creation',
+      source: 'business',
+      description: 'Bad amount using rzp_test_secretvalue Basic c2VjcmV0 buyer@example.com +919876543210 https://api.razorpay.com/v1/orders?token=abc',
+      metadata: { secretField: 'must-not-be-logged' },
+    },
+  }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+
+  await assert.rejects(
+    createRazorpayOrder({ orderNumber: 'UVS-TEST', amount: 15000 }),
+    (error) => error.code === 'RAZORPAY_PROVIDER_REJECTED'
+      && error.status === 422
+      && error.providerError?.status === 400
+      && error.providerError?.code === 'BAD_REQUEST_ERROR'
+      && error.providerError?.reason === 'input_validation_failed'
+      && error.providerError?.field === 'amount'
+      && error.providerError?.step === 'order_creation'
+      && error.providerError?.source === 'business'
+      && !JSON.stringify(error.providerError).includes('rzp_test_secretvalue')
+      && !JSON.stringify(error.providerError).includes('c2VjcmV0')
+      && !JSON.stringify(error.providerError).includes('buyer@example.com')
+      && !JSON.stringify(error.providerError).includes('9876543210')
+      && !JSON.stringify(error.providerError).includes('token=abc')
+      && !JSON.stringify(error.providerError).includes('must-not-be-logged'),
+  )
+
+  const logged400 = JSON.stringify(logged.at(-1))
+  assert.equal(logged400.includes('BAD_REQUEST_ERROR'), true)
+  assert.equal(logged400.includes('rzp_test_secretvalue'), false)
+  assert.equal(logged400.includes('c2VjcmV0'), false)
+  assert.equal(logged400.includes('buyer@example.com'), false)
+  assert.equal(logged400.includes('9876543210'), false)
+  assert.equal(logged400.includes('token=abc'), false)
+  assert.equal(logged400.includes('must-not-be-logged'), false)
+
+  // HTTP 401 auth rejection -> RAZORPAY_PROVIDER_REJECTED (not unknown), 502 status.
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: {
+      code: 'BAD_REQUEST_ERROR',
+      description: 'Authentication failed',
+    },
+  }), { status: 401, headers: { 'Content-Type': 'application/json' } })
+
+  await assert.rejects(
+    createRazorpayOrder({ orderNumber: 'UVS-TEST', amount: 15000 }),
+    (error) => error.code === 'RAZORPAY_PROVIDER_REJECTED'
+      && error.status === 502
+      && error.providerError?.status === 401,
+  )
+
+  // HTTP 500 & 503 -> still RAZORPAY_PROVIDER_OUTCOME_UNKNOWN (503).
+  for (const status of [500, 503]) {
     globalThis.fetch = async () => new Response(JSON.stringify({
-      error: { code: privateDetail, description: privateDetail },
+      error: { code: 'SERVER_ERROR', description: 'Temporary outage' },
     }), { status, headers: { 'Content-Type': 'application/json' } })
     await assert.rejects(
       createRazorpayOrder({ orderNumber: 'UVS-TEST', amount: 15000 }),
-      (error) => error.code === 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN' && error.status === 503,
+      (error) => error.code === 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN'
+        && error.status === 503
+        && error.providerError?.status === status,
     )
   }
-  assert.equal(messages.join(' ').includes(privateDetail), false)
+
+  // Non-create GET failures (e.g. fetchRazorpayTestOrder 400) remain unknown.
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: { code: 'BAD_REQUEST_ERROR', description: 'Lookup error' },
+  }), { status: 400, headers: { 'Content-Type': 'application/json' } })
+  await assert.rejects(
+    fetchRazorpayTestOrder('order_lookup'),
+    (error) => error.code === 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN' && error.status === 503,
+  )
 })
 
 test('Razorpay order creation quarantines malformed and mismatched provider responses', async (context) => {
@@ -511,7 +576,8 @@ test('network errors are sanitized from logs and returned errors', async (contex
   )
   await assert.rejects(
     createRazorpayOrder({ orderNumber: 'UVS-TEST', amount: 15000 }),
-    (error) => error.code === 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN'
+    (error) => error.code === 'RAZORPAY_PROVIDER_REJECTED'
+      && error.status === 502
       && !error.message.includes(syntheticSecret),
   )
   assert.equal(messages.join(' ').includes(syntheticSecret), false)

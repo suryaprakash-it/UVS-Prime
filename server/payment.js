@@ -2,11 +2,61 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { resolveRazorpayEnvironment } from './payment-environment.js'
 
 const RAZORPAY_API = 'https://api.razorpay.com/v1'
+const DEFINITIVE_ORDER_REJECTION_STATUSES = new Set([400, 401, 403, 422])
 
-function paymentError(message, status = 503, code) {
+function stripControlChars(value) {
+  return [...value]
+    .map((ch) => {
+      const code = ch.charCodeAt(0)
+      return code <= 31 || code === 127 ? ' ' : ch
+    })
+    .join('')
+}
+
+function sanitizeProviderToken(value, pattern, maxLength = 80) {
+  if (typeof value !== 'string') return null
+  const cleaned = stripControlChars(value).trim()
+  if (!cleaned || cleaned.length > maxLength || !pattern.test(cleaned)) return null
+  return cleaned
+}
+
+function sanitizeProviderText(value, maxLength = 200) {
+  if (typeof value !== 'string') return null
+  const cleaned = stripControlChars(value)
+    .replace(/rzp_(?:test|live)_[A-Za-z0-9_-]*/gi, '[REDACTED_KEY]')
+    .replace(/Basic\s+[A-Za-z0-9+/=_-]+/gi, 'Basic [REDACTED]')
+    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, '[REDACTED_EMAIL]')
+    .replace(/\b(?:\+?\d[\d\s-]{8,}\d)\b/g, '[REDACTED_PHONE]')
+    .replace(/(https?:\/\/[^\s?#]+)[?#][^\s]*/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return null
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength)}…` : cleaned
+}
+
+function sanitizeProviderError(payload, status) {
+  const err = payload && typeof payload === 'object' && !Array.isArray(payload) && payload.error && typeof payload.error === 'object'
+    ? payload.error
+    : null
+  const details = { status }
+  if (!err) return details
+  const code = sanitizeProviderToken(err.code, /^[A-Z][A-Z0-9_]{1,63}$/, 64)
+  if (code) details.code = code
+  for (const field of ['reason', 'field', 'step', 'source']) {
+    const cleaned = sanitizeProviderToken(err[field], /^[A-Za-z0-9_.-]{1,80}$/, 80)
+    if (cleaned) details[field] = cleaned
+  }
+  const description = sanitizeProviderText(err.description, 200)
+  if (description) details.description = description
+  return details
+}
+
+function paymentError(message, status = 503, code, providerError = undefined) {
   const error = new Error(message)
   error.status = status
   if (code) error.code = code
+  if (providerError) error.providerError = providerError
   return error
 }
 
@@ -96,7 +146,7 @@ function credentials() {
   return configuration
 }
 
-async function razorpayRequest(path, { method = 'GET', body } = {}) {
+async function razorpayRequest(path, { method = 'GET', body, definitiveRejectionStatuses = null } = {}) {
   const { keyId, keySecret } = credentials()
   let response
   try {
@@ -119,11 +169,24 @@ async function razorpayRequest(path, { method = 'GET', body } = {}) {
   }
   const payload = await response.json().catch(() => null)
   if (!response.ok) {
-    console.error('Razorpay returned an unsuccessful response.', { status: response.status })
+    const providerError = sanitizeProviderError(payload, response.status)
+    console.error('Razorpay returned an unsuccessful response.', providerError)
+    if (definitiveRejectionStatuses?.has(response.status)) {
+      const authFailure = response.status === 401 || response.status === 403
+      throw paymentError(
+        authFailure
+          ? 'Online payment could not be authenticated with the payment provider. No payment was taken.'
+          : 'The payment provider rejected this payment request. No payment was taken. Please try again.',
+        authFailure ? 502 : 422,
+        'RAZORPAY_PROVIDER_REJECTED',
+        providerError,
+      )
+    }
     throw paymentError(
       'The payment provider outcome is uncertain. This payment requires reconciliation.',
       503,
       'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN',
+      providerError,
     )
   }
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
@@ -145,6 +208,7 @@ export async function createRazorpayOrder({ orderNumber, amount }) {
       currency: 'INR',
       receipt: orderNumber,
     },
+    definitiveRejectionStatuses: DEFINITIVE_ORDER_REJECTION_STATUSES,
   })
   if (typeof gatewayOrder?.id !== 'string'
     || !gatewayOrder.id.trim()

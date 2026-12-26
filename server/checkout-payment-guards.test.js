@@ -716,3 +716,101 @@ test('double-submit same online request ID returns existing order and retries af
   assert.equal(retryAfterFailure.payload.data.payment, null)
   assert.equal(orderCreates, 0)
 })
+
+test('definitive Razorpay rejection marks attempt failed (retryable) while true unknown locks for reconciliation', async (context) => {
+  configureRazorpayTest(context)
+  const makeClient = () => {
+    const state = {
+      order: {
+        id: 'order-reject-1',
+        orderNumber: 'UVS-REJECT-1',
+        total: 4499,
+        paymentExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+        stockReservationId: 'res-1',
+        status: 'pending',
+        paymentStatus: 'pending',
+        cancellationRequest: null,
+      },
+      attempts: [],
+      nextId: 1,
+    }
+    const client = {
+      state,
+      $queryRaw: async () => [],
+      $transaction: async (cb) => cb(client),
+      paymentDataEnvironment: { findUnique: async () => ({ id: 'primary', environment: 'test' }) },
+      order: {
+        findUnique: async () => state.order,
+        update: async ({ data }) => Object.assign(state.order, data),
+      },
+      paymentAttempt: {
+        findFirst: async ({ where }) => state.attempts
+          .filter((a) => a.orderId === where.orderId && where.status.in.includes(a.status))
+          .sort((a, b) => b.createdAt - a.createdAt)[0] || null,
+        create: async ({ data }) => {
+          const a = { id: `att-${state.nextId++}`, createdAt: new Date(), ...data }
+          state.attempts.push(a)
+          return a
+        },
+        findUnique: async ({ where }) => state.attempts.find((a) => a.id === where.id) || null,
+        update: async ({ where, data }) => {
+          const a = state.attempts.find((x) => x.id === where.id)
+          Object.assign(a, data)
+          return a
+        },
+      },
+    }
+    return client
+  }
+
+  // Definitive 400/401 rejection marks attempt failed & order failed (retryable!).
+  const rejectedClient = makeClient()
+  await assert.rejects(
+    createPaymentAttempt(rejectedClient.state.order, {
+      client: rejectedClient,
+      createProviderOrder: async () => {
+        const err = new Error('The payment provider rejected this payment request.')
+        err.status = 422
+        err.code = 'RAZORPAY_PROVIDER_REJECTED'
+        throw err
+      },
+    }),
+    (err) => err.code === 'RAZORPAY_PROVIDER_REJECTED',
+  )
+  assert.equal(rejectedClient.state.attempts[0].status, 'failed')
+  assert.equal(rejectedClient.state.order.paymentStatus, 'failed')
+
+  // Fresh retry succeeds on the same order without locking.
+  const retried = await createPaymentAttempt(rejectedClient.state.order, {
+    client: rejectedClient,
+    createProviderOrder: async () => ({
+      gatewayOrder: { id: 'order_retry_ok', amount: 449900, currency: 'INR' },
+      keyId: 'rzp_test_synthetic',
+    }),
+  })
+  assert.equal(retried.attempt.status, 'created')
+  assert.equal(retried.attempt.gatewayOrderId, 'order_retry_ok')
+
+  // True unknown outcome still locks attempt as unknown and blocks retry.
+  const unknownClient = makeClient()
+  await assert.rejects(
+    createPaymentAttempt(unknownClient.state.order, {
+      client: unknownClient,
+      createProviderOrder: async () => {
+        const err = new Error('The payment provider outcome is uncertain.')
+        err.status = 503
+        err.code = 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN'
+        throw err
+      },
+    }),
+    (err) => err.code === 'RAZORPAY_PROVIDER_OUTCOME_UNKNOWN',
+  )
+  assert.equal(unknownClient.state.attempts[0].status, 'unknown')
+  await assert.rejects(
+    createPaymentAttempt(unknownClient.state.order, {
+      client: unknownClient,
+      createProviderOrder: async () => { throw new Error('Must not call provider for unknown attempt') },
+    }),
+    (err) => err.status === 409 && /manual reconciliation/.test(err.message),
+  )
+})
