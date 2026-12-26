@@ -2,7 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { resolveRazorpayEnvironment } from './payment-environment.js'
 
 const RAZORPAY_API = 'https://api.razorpay.com/v1'
-const DEFINITIVE_ORDER_REJECTION_STATUSES = new Set([400, 401, 403, 422])
+const DEFINITIVE_ORDER_REJECTION_STATUSES = new Set([400, 401, 403, 422, 429])
 
 function stripControlChars(value) {
   return [...value]
@@ -173,11 +173,14 @@ async function razorpayRequest(path, { method = 'GET', body, definitiveRejection
     console.error('Razorpay returned an unsuccessful response.', providerError)
     if (definitiveRejectionStatuses?.has(response.status)) {
       const authFailure = response.status === 401 || response.status === 403
+      const rateLimited = response.status === 429
       throw paymentError(
         authFailure
           ? 'Online payment could not be authenticated with the payment provider. No payment was taken.'
-          : 'The payment provider rejected this payment request. No payment was taken. Please try again.',
-        authFailure ? 502 : 422,
+          : rateLimited
+            ? 'Too many payment requests right now. No payment was taken. Please wait a minute and try again.'
+            : 'The payment provider rejected this payment request. No payment was taken. Please try again.',
+        authFailure ? 502 : rateLimited ? 429 : 422,
         'RAZORPAY_PROVIDER_REJECTED',
         providerError,
       )

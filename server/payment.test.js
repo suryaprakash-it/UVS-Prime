@@ -280,6 +280,22 @@ test('Razorpay order creation classifies 400/401 as definitive rejection with re
       && error.providerError?.status === 401,
   )
 
+  // HTTP 429 rate-limit rejection on POST /orders -> RAZORPAY_PROVIDER_REJECTED (429, retryable wait message).
+  globalThis.fetch = async () => new Response(JSON.stringify({
+    error: {
+      code: 'BAD_REQUEST_ERROR',
+      description: 'Too many requests',
+    },
+  }), { status: 429, headers: { 'Content-Type': 'application/json' } })
+
+  await assert.rejects(
+    createRazorpayOrder({ orderNumber: 'UVS-TEST', amount: 15000 }),
+    (error) => error.code === 'RAZORPAY_PROVIDER_REJECTED'
+      && error.status === 429
+      && /wait a minute and try again/i.test(error.message)
+      && error.providerError?.status === 429,
+  )
+
   // HTTP 500 & 503 -> still RAZORPAY_PROVIDER_OUTCOME_UNKNOWN (503).
   for (const status of [500, 503]) {
     globalThis.fetch = async () => new Response(JSON.stringify({
