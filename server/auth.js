@@ -3,6 +3,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 const SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000
 const JWT_ISSUER = 'uvsprime-api'
 const JWT_AUDIENCE = 'uvsprime-customer-api'
+const JWT_CLOCK_SKEW_SECONDS = 30
 
 function authError(message, status = 401) {
   const error = new Error(message)
@@ -74,7 +75,7 @@ function verifySessionToken(token) {
     || claims.aud !== JWT_AUDIENCE
     || !Number.isInteger(claims.iat)
     || !Number.isInteger(claims.exp)
-    || claims.iat > now
+    || claims.iat > now + JWT_CLOCK_SKEW_SECONDS
     || claims.exp <= now
     || claims.exp <= claims.iat
     || claims.exp - claims.iat > SESSION_LIFETIME_MS / 1000

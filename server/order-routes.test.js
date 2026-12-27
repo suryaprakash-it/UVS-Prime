@@ -316,3 +316,48 @@ test('customer order detail remains scoped to the authenticated user', async (t)
   })
   assert.equal((await response.json()).data.id, 'order-1')
 })
+
+
+test('listOrders schedules throttled background cleanup without blocking the GET response', async (t) => {
+  const { createOrderController } = await import('./controllers/order.controller.js')
+  let cleanupScheduled = 0
+  let cleanupResolved = false
+  const controller = createOrderController({
+    prisma: {
+      order: {
+        findMany: async () => [{
+          id: 'order-1',
+          orderNumber: 'UVS-1',
+          userId: 'customer-1',
+          items: [],
+          total: 100,
+          subtotal: 100,
+          discount: 0,
+          shipping: 0,
+          codFee: 0,
+          createdAt: new Date('2026-01-01T00:00:00.000Z'),
+          updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+        }],
+        count: async () => 1,
+      },
+    },
+    scheduleExpiredOrderCleanup: () => {
+      cleanupScheduled += 1
+      return new Promise(() => {}) // intentionally never resolves to prove GET does not await it
+    },
+  })
+  const app = express()
+  app.use((request, _response, next) => { request.user = { id: 'customer-1' }; next() })
+  app.get('/orders', controller.listOrders)
+  const server = createServer(app)
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve())))
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/orders`)
+  const body = await response.json()
+  assert.equal(response.status, 200)
+  assert.equal(cleanupScheduled, 1)
+  assert.equal(cleanupResolved, false)
+  assert.equal(body.data.length, 1)
+  assert.equal(body.meta.total, 1)
+})

@@ -814,3 +814,122 @@ test('definitive Razorpay rejection marks attempt failed (retryable) while true 
     (err) => err.status === 409 && /manual reconciliation/.test(err.message),
   )
 })
+
+
+test('P2002 race and in-transaction duplicates share cancellation guards and return retryPayment/payment payloads', async (context) => {
+  configureRazorpayTest(context)
+  configureOfflineShiprocket(context)
+  const requestId = '44444444-4444-4444-8444-444444444444'
+  let attemptStatus = 'failed'
+  let duplicateOrder = {
+    id: 'order-race-online',
+    orderNumber: 'UVS-RACE-1',
+    userId: 'customer-1',
+    checkoutRequestId: requestId,
+    paymentMethod: 'online',
+    courierMethod: 'shiprocket',
+    paymentStatus: 'failed',
+    status: 'pending',
+    total: 999,
+    items: [],
+    cancellationRequest: null,
+  }
+  let findFirstCalls = 0
+  const prisma = {
+    paymentDataEnvironment: { findUnique: async () => ({ environment: 'test' }) },
+    address: { findFirst: async () => ({ id: 'address-1', userId: 'customer-1', pincode: '560001', state: 'Karnataka' }) },
+    order: {
+      findFirst: async () => {
+        findFirstCalls += 1
+        return findFirstCalls === 1 ? null : duplicateOrder
+      },
+    },
+    paymentAttempt: {
+      findFirst: async () => ({
+        id: 'attempt-race-1',
+        provider: 'razorpay',
+        providerEnvironment: 'test',
+        captureMode: 'automatic',
+        gatewayOrderId: 'order_race_rzp',
+        amount: 99900,
+        currency: 'INR',
+        status: attemptStatus,
+      }),
+    },
+    $transaction: async () => {
+      const error = new Error('Unique constraint failed')
+      error.code = 'P2002'
+      throw error
+    },
+  }
+  const controller = createOrderController({ prisma })
+  const makeRequest = (paymentMethod = 'online') => ({
+    user: { id: 'customer-1' },
+    body: {
+      addressId: 'address-1',
+      email: 'buyer@example.test',
+      phone: '9876543210',
+      courierMethod: 'shiprocket',
+      paymentMethod,
+      requestId,
+    },
+  })
+
+  // 1. P2002 race on online order with failed attempt -> retryPayment: true
+  findFirstCalls = 0
+  const raceFailed = responseStub()
+  await controller.placeOrder(makeRequest('online'), raceFailed)
+  assert.equal(raceFailed.statusCode, 200)
+  assert.equal(raceFailed.payload.data.order.id, 'order-race-online')
+  assert.equal(raceFailed.payload.data.retryPayment, true)
+  assert.equal(raceFailed.payload.data.payment, null)
+
+  // 2. P2002 race on online order with created attempt -> returns payment payload
+  findFirstCalls = 0
+  attemptStatus = 'created'
+  const raceCreated = responseStub()
+  await controller.placeOrder(makeRequest('online'), raceCreated)
+  assert.equal(raceCreated.statusCode, 200)
+  assert.equal(raceCreated.payload.data.payment.razorpayOrderId, 'order_race_rzp')
+
+  // 3. P2002 race on online order under cancellation review -> 409
+  findFirstCalls = 0
+  duplicateOrder = { ...duplicateOrder, cancellationRequest: { status: 'requested' } }
+  const raceCancelled = responseStub()
+  await controller.placeOrder(makeRequest('online'), raceCancelled)
+  assert.equal(raceCancelled.statusCode, 409)
+  assert.match(raceCancelled.payload.error.message, /cancellation request/)
+
+  // 4. In-transaction duplicate on cancelled online order -> 409
+  let txFindCalls = 0
+  duplicateOrder = { ...duplicateOrder, status: 'cancelled', cancellationRequest: null }
+  prisma.$transaction = async (operation) => operation({
+    $queryRaw: async () => [],
+    order: { findFirst: async () => { txFindCalls += 1; return duplicateOrder } },
+  })
+  findFirstCalls = 0
+  const inTxCancelled = responseStub()
+  await controller.placeOrder(makeRequest('online'), inTxCancelled)
+  assert.equal(txFindCalls, 1)
+  assert.equal(inTxCancelled.statusCode, 409)
+  assert.match(inTxCancelled.payload.error.message, /cancellation request/)
+
+  // 5. In-transaction duplicate on COD order returns 200 without invoking createOrderShipment
+  process.env.COD_ENABLED = 'true'
+  duplicateOrder = {
+    ...duplicateOrder,
+    paymentMethod: 'cod',
+    paymentStatus: 'pending',
+    status: 'confirmed',
+    shipmentId: null,
+  }
+  prisma.order.updateMany = async () => { throw new Error('Must not trigger shipment creation for duplicate COD order') }
+  prisma.order.update = async () => { throw new Error('Must not update duplicate COD order') }
+  prisma.vendorShipment = { upsert: async () => { throw new Error('Must not create vendor shipment for duplicate COD order') } }
+  findFirstCalls = 0
+  const inTxCodDup = responseStub()
+  await controller.placeOrder(makeRequest('cod'), inTxCodDup)
+  assert.equal(inTxCodDup.statusCode, 200)
+  assert.equal(inTxCodDup.payload.data.order.id, 'order-race-online')
+  assert.equal(inTxCodDup.payload.data.payment, null)
+})

@@ -243,3 +243,37 @@ test('expiry cleanup leaves a payment moved to review after the initial scan unt
 
   assert.equal(writes.length, 0)
 })
+
+
+test('throttled expired order cleanup runs in background, prevents overlap, and respects interval', async () => {
+  const { createThrottledExpiredOrderCleanup } = await import('./maintenance.js')
+  let currentTime = 1_000_000
+  let cleanupCalls = 0
+  let finishRun
+  const scheduled = []
+  const trigger = createThrottledExpiredOrderCleanup({
+    intervalMs: 60_000,
+    now: () => currentTime,
+    cleanup: () => {
+      cleanupCalls += 1
+      return new Promise((resolve) => { finishRun = resolve })
+    },
+    scheduleBackground: (_op, task) => {
+      scheduled.push(task())
+    },
+  })
+
+  assert.equal(trigger(), true)
+  assert.equal(trigger(), false)
+  currentTime += 61_000
+  assert.equal(trigger(), false)
+  await Promise.resolve()
+  assert.equal(cleanupCalls, 1)
+
+  finishRun()
+  await Promise.all(scheduled)
+  assert.equal(trigger(), true)
+  finishRun()
+  await Promise.all(scheduled)
+  assert.equal(cleanupCalls, 2)
+})

@@ -633,3 +633,53 @@ test('worker reclaims a persisted stale lease after restart and completes the ev
   assert.equal(event.lockToken, null)
   assert.equal(event.attempts, 1)
 })
+
+
+test('parkOutboxOutcome stops after maxParkAttempts on sustained DB outage instead of looping forever', async () => {
+  const event = createOutboxEvent()
+  const { client } = createRawOutboxClient(event, { failQuarantineCount: 20 })
+  const logs = []
+
+  await processPaymentOutbox({
+    client,
+    notify: async () => ({ email: { sent: false, outcome: PROVIDER_OUTCOMES.UNKNOWN } }),
+    leaseDurationMs: 1000,
+    heartbeatIntervalMs: 500,
+    maxParkAttempts: 3,
+    maxParkDurationMs: 5000,
+    initialParkRetryDelayMs: 5,
+    maxParkRetryDelayMs: 10,
+    logger: { error: (...args) => logs.push(args) },
+  })
+
+  assert.equal(event.status, 'side_effect_started')
+  const exhaustedLog = logs.find(([message]) => message.includes('retry limit exceeded'))
+  assert.ok(exhaustedLog)
+  assert.equal(exhaustedLog[1].parkAttempts, 3)
+  assert.equal(exhaustedLog[1].errorCode, 'DB_UNAVAILABLE')
+})
+
+test('retry_pending caps at maxRetryAttempts and parks exhausted events as terminal failed_permanent', async () => {
+  const event = createOutboxEvent({ attempts: 2 })
+  const { client } = createRawOutboxClient(event)
+  const logs = []
+  let notifyCalls = 0
+  const options = {
+    client,
+    notify: async () => {
+      notifyCalls += 1
+      return { email: { sent: false, outcome: PROVIDER_OUTCOMES.CONFIRMED_UNSUCCESSFUL } }
+    },
+    maxRetryAttempts: 3,
+    logger: { error: (...args) => logs.push(args) },
+  }
+
+  await processPaymentOutbox(options)
+  await processPaymentOutbox(options)
+
+  assert.equal(event.status, 'failed_permanent')
+  assert.equal(event.lastErrorCode, 'EMAIL_DELIVERY_FAILED')
+  assert.equal(event.lockToken, null)
+  assert.equal(notifyCalls, 1)
+  assert.ok(logs.some(([message]) => message.includes('exceeded max retry attempts')))
+})

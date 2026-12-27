@@ -10,7 +10,7 @@ import {
   paymentMode,
   razorpayPublicKeyId,
 } from '../payment-provider.js'
-import { releaseExpiredOnlineOrders } from '../maintenance.js'
+import { createThrottledExpiredOrderCleanup } from '../maintenance.js'
 import { dispatchOrderNotifications } from '../order-notifications.js'
 import { calculateInclusiveGst } from '../gst.js'
 import { codEnabled, createOrderShipment, resolveCourierMethod } from '../shipping.js'
@@ -1055,7 +1055,53 @@ async function measureCartTransactionStage(stageTimings, name, operation) {
   }
 }
 
-export function createOrderController({ prisma }) {
+const CANCELLATION_BLOCKING_STATUSES = ['requested', 'shipment_cancellation_pending', 'shipment_cancellation_failed']
+const triggerExpiredOnlineOrderCleanup = createThrottledExpiredOrderCleanup()
+
+async function resolveDuplicateOrderResponse({ existing, input, courierMethod, prisma, response }) {
+  if (existing.paymentMethod !== input.paymentMethod) {
+    return response.status(409).json({ error: { message: 'This checkout request was already used for a different payment method.' } })
+  }
+  if (courierMethod && existing.courierMethod && existing.courierMethod !== courierMethod) {
+    return response.status(409).json({ error: { message: 'This checkout request was already used for a different courier method.' } })
+  }
+  if (existing.status === 'cancelled'
+    || CANCELLATION_BLOCKING_STATUSES.includes(existing.cancellationRequest?.status)) {
+    return response.status(409).json({ error: { message: 'This order cannot continue while its cancellation request is being reviewed.' } })
+  }
+  if (input.paymentMethod === 'cod') {
+    return response.json({ data: { order: serializeCustomerOrder(existing), payment: null } })
+  }
+  if (existing.paymentStatus === 'paid') {
+    return response.json({ data: { order: serializeCustomerOrder(existing), payment: null } })
+  }
+  const latestAttempt = await prisma.paymentAttempt.findFirst({
+    where: { orderId: existing.id },
+    orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+  })
+  if (latestAttempt?.status === 'authorized') {
+    return response.json({
+      data: { order: serializeCustomerOrder(existing), payment: null, paymentPending: true },
+    })
+  }
+  if (latestAttempt && ['creating', 'processing', 'unknown'].includes(latestAttempt.status)) {
+    return response.status(409).json({
+      error: { message: 'This payment operation is unresolved and requires manual reconciliation.' },
+    })
+  }
+  if (latestAttempt?.status === 'created') {
+    if (paymentAttemptProvider(latestAttempt) === 'razorpay') await assertPaymentDataEnvironment(prisma)
+    return response.json({
+      data: {
+        order: serializeCustomerOrder(existing),
+        payment: paymentPayload(existing, latestAttempt, paymentAttemptProvider(latestAttempt) === 'razorpay' ? razorpayPublicKeyId() : null),
+      },
+    })
+  }
+  return response.json({ data: { order: serializeCustomerOrder(existing), payment: null, retryPayment: true } })
+}
+
+export function createOrderController({ prisma, scheduleExpiredOrderCleanup = triggerExpiredOnlineOrderCleanup }) {
   return {
     getCart: async (request, response) => {
       const stageTimings = []
@@ -1248,45 +1294,14 @@ export function createOrderController({ prisma }) {
         where: { userId: request.user.id, checkoutRequestId: input.requestId },
         include: includeCustomerOrder,
       })
-      if (existing && existing.paymentMethod !== input.paymentMethod) {
-        return response.status(409).json({ error: { message: 'This checkout request was already used for a different payment method.' } })
-      }
-      if (existing && input.courierMethod && existing.courierMethod !== input.courierMethod) {
-        return response.status(409).json({ error: { message: 'This checkout request was already used for a different courier method.' } })
-      }
-      if (existing && (existing.status === 'cancelled'
-        || ['requested', 'shipment_cancellation_pending', 'shipment_cancellation_failed'].includes(existing.cancellationRequest?.status))) {
-        return response.status(409).json({ error: { message: 'This order cannot continue while its cancellation request is being reviewed.' } })
-      }
-      if (existing && input.paymentMethod === 'cod') {
-        return response.json({ data: { order: serializeCustomerOrder(existing), payment: null } })
-      }
-      if (existing && input.paymentMethod === 'online') {
-        if (existing.paymentStatus === 'paid') return response.json({ data: { order: serializeCustomerOrder(existing), payment: null } })
-        const latestAttempt = await prisma.paymentAttempt.findFirst({
-          where: { orderId: existing.id },
-          orderBy: { createdAt: 'desc' },
+      if (existing) {
+        return resolveDuplicateOrderResponse({
+          existing,
+          input,
+          courierMethod: input.courierMethod,
+          prisma,
+          response,
         })
-        if (latestAttempt?.status === 'authorized') {
-          return response.json({
-            data: { order: serializeCustomerOrder(existing), payment: null, paymentPending: true },
-          })
-        }
-        if (latestAttempt && ['creating', 'processing', 'unknown'].includes(latestAttempt.status)) {
-          return response.status(409).json({
-            error: { message: 'This payment operation is unresolved and requires manual reconciliation.' },
-          })
-        }
-        if (latestAttempt?.status === 'created') {
-          if (paymentAttemptProvider(latestAttempt) === 'razorpay') await assertPaymentDataEnvironment(prisma)
-          return response.json({
-            data: {
-              order: serializeCustomerOrder(existing),
-              payment: paymentPayload(existing, latestAttempt, paymentAttemptProvider(latestAttempt) === 'razorpay' ? razorpayPublicKeyId() : null),
-            },
-          })
-        }
-        return response.json({ data: { order: serializeCustomerOrder(existing), payment: null, retryPayment: true } })
       }
       const address = await prisma.address.findFirst({ where: { id: input.addressId, userId: request.user.id } })
       if (!address) return response.status(404).json({ error: { message: 'Select a saved delivery address to continue.' } })
@@ -1300,19 +1315,9 @@ export function createOrderController({ prisma }) {
           await lockCartOwner(tx, request.user.id)
           const duplicate = await tx.order.findFirst({
             where: { userId: request.user.id, checkoutRequestId: input.requestId },
-            include: includeOrderItems,
+            include: includeCustomerOrder,
           })
           if (duplicate) {
-            if (duplicate.paymentMethod !== input.paymentMethod) {
-              const error = new Error('This checkout request was already used for a different payment method.')
-              error.status = 409
-              throw error
-            }
-            if (duplicate.courierMethod && duplicate.courierMethod !== courierMethod) {
-              const error = new Error('This checkout request was already used for a different courier method.')
-              error.status = 409
-              throw error
-            }
             return { order: duplicate, duplicate: true }
           }
 
@@ -1449,42 +1454,22 @@ export function createOrderController({ prisma }) {
           await tx.cartItem.deleteMany({ where: { cartId: cart.id } })
           return { order: reservedOrder, duplicate: false }
         }, { ...CHECKOUT_TRANSACTION_TIMEOUTS, isolationLevel: 'ReadCommitted' })
-        if (!order.duplicate && input.paymentMethod === 'cod') {
+        if (order.duplicate) {
+          return resolveDuplicateOrderResponse({
+            existing: order.order,
+            input,
+            courierMethod,
+            prisma,
+            response,
+          })
+        }
+        if (input.paymentMethod === 'cod') {
           await dispatchOrderNotifications({
             orderId: order.order.id,
             event: 'cod_confirmation',
           })
         }
         if (input.paymentMethod === 'online') {
-          if (order.duplicate) {
-            if (order.order.paymentStatus === 'paid') {
-              return response.json({ data: { order: serializeCustomerOrder(order.order), payment: null } })
-            }
-            const latestAttempt = await prisma.paymentAttempt.findFirst({
-              where: { orderId: order.order.id },
-              orderBy: { createdAt: 'desc' },
-            })
-            if (latestAttempt?.status === 'authorized') {
-              return response.json({
-                data: { order: serializeCustomerOrder(order.order), payment: null, paymentPending: true },
-              })
-            }
-            if (latestAttempt && ['creating', 'processing', 'unknown'].includes(latestAttempt.status)) {
-              return response.status(409).json({
-                error: { message: 'This payment operation is unresolved and requires manual reconciliation.' },
-              })
-            }
-            if (latestAttempt?.status === 'created') {
-              if (paymentAttemptProvider(latestAttempt) === 'razorpay') await assertPaymentDataEnvironment(prisma)
-              return response.json({
-                data: {
-                  order: serializeCustomerOrder(order.order),
-                  payment: paymentPayload(order.order, latestAttempt, paymentAttemptProvider(latestAttempt) === 'razorpay' ? razorpayPublicKeyId() : null),
-                },
-              })
-            }
-            return response.json({ data: { order: serializeCustomerOrder(order.order), payment: null, retryPayment: true } })
-          }
           const { attempt, keyId } = await createPaymentAttempt(order.order, {
             client: prisma,
             correlationId: request.correlationId,
@@ -1497,7 +1482,7 @@ export function createOrderController({ prisma }) {
           })
         }
         await createOrderShipment(order.order.id)
-        return response.status(order.duplicate ? 200 : 201).json({
+        return response.status(201).json({
           data: { order: await refreshOrder(order.order.id, prisma), payment: null },
         })
       } catch (error) {
@@ -1508,16 +1493,16 @@ export function createOrderController({ prisma }) {
         if (error.code === 'P2002') {
           const duplicate = await prisma.order.findFirst({
             where: { userId: request.user.id, checkoutRequestId: input.requestId },
-            include: includeOrderItems,
+            include: includeCustomerOrder,
           })
           if (duplicate) {
-            if (duplicate.paymentMethod !== input.paymentMethod) {
-              return response.status(409).json({ error: { message: 'This checkout request was already used for a different payment method.' } })
-            }
-            if (duplicate.courierMethod && duplicate.courierMethod !== courierMethod) {
-              return response.status(409).json({ error: { message: 'This checkout request was already used for a different courier method.' } })
-            }
-            return response.json({ data: { order: serializeCustomerOrder(duplicate), payment: null } })
+            return resolveDuplicateOrderResponse({
+              existing: duplicate,
+              input,
+              courierMethod,
+              prisma,
+              response,
+            })
           }
         }
         throw error
@@ -1525,7 +1510,7 @@ export function createOrderController({ prisma }) {
     },
 
     listOrders: async (request, response) => {
-      await releaseExpiredOnlineOrders()
+      scheduleExpiredOrderCleanup()
       const { page, limit, skip } = pagination(request)
       const [data, total] = await Promise.all([
         prisma.order.findMany({

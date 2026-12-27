@@ -1,4 +1,5 @@
 import { prisma } from './db.js'
+import { runInBackground } from './background.js'
 import { dispatchOrderNotifications } from './order-notifications.js'
 import { safeErrorMetadata } from './safe-log-metadata.js'
 import { releaseOrderItemStock } from './product-inventory.js'
@@ -83,5 +84,32 @@ export async function releaseExpiredOnlineOrders({
   }
   if (failOnError && failedOrders > 0) {
     throw new Error(`${failedOrders} expired online order reservation(s) could not be released.`)
+  }
+}
+
+export function createThrottledExpiredOrderCleanup({
+  intervalMs = 60_000,
+  cleanup = releaseExpiredOnlineOrders,
+  scheduleBackground = runInBackground,
+  now = () => Date.now(),
+} = {}) {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
+    throw new Error('Expired order cleanup throttle interval must be a positive integer.')
+  }
+  let lastStartedAt = -Infinity
+  let active = false
+  return () => {
+    const currentTime = now()
+    if (active || currentTime - lastStartedAt < intervalMs) return false
+    lastStartedAt = currentTime
+    active = true
+    scheduleBackground('orders.expired-cleanup', async () => {
+      try {
+        await cleanup()
+      } finally {
+        active = false
+      }
+    })
+    return true
   }
 }

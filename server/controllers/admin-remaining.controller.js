@@ -558,6 +558,16 @@ const requireMediaUploadAvailability = () => {
             },
             lockedAt: { lt: new Date(now - 5 * 60 * 1000) },
           },
+          {
+            status: { in: ['manual_review', 'failed_permanent'] },
+            eventType: {
+              in: [
+                'payment_success_notification',
+                'payment_failure_notification',
+                'payment_success_shipment',
+              ],
+            },
+          },
         ],
       }
       const [events, total] = await Promise.all([
@@ -580,6 +590,8 @@ const requireMediaUploadAvailability = () => {
         'EMAIL_OUTCOME_UNKNOWN',
         'SIDE_EFFECT_OUTCOME_UNKNOWN',
         'SHIPMENT_OUTCOME_UNKNOWN',
+        'EMAIL_DELIVERY_FAILED',
+        'MAX_RETRIES_EXCEEDED',
       ])
       response.json({
         data: {

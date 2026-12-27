@@ -11,6 +11,11 @@ const OUTBOX_EVENTS = new Set([
 ])
 const DEFAULT_LEASE_DURATION_MS = 5 * 60 * 1000
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 60 * 1000
+const DEFAULT_MAX_RETRY_ATTEMPTS = 8
+const DEFAULT_MAX_PARK_ATTEMPTS = 5
+const DEFAULT_MAX_PARK_DURATION_MS = 60_000
+const DEFAULT_PARK_RETRY_DELAY_MS = 1000
+const DEFAULT_PARK_MAX_RETRY_DELAY_MS = 30_000
 
 export async function enqueuePaymentOutbox(tx, { orderId, attemptId, eventType }) {
   if (!OUTBOX_EVENTS.has(eventType)) throw new Error('Unsupported payment outbox event.')
@@ -140,9 +145,17 @@ async function parkOutboxOutcome({
   logger,
   status,
   lastErrorCode = status === 'preview' ? 'EMAIL_PREVIEW_ONLY' : 'EMAIL_OUTCOME_UNKNOWN',
+  maxParkAttempts = DEFAULT_MAX_PARK_ATTEMPTS,
+  maxParkDurationMs = DEFAULT_MAX_PARK_DURATION_MS,
+  initialParkRetryDelayMs = DEFAULT_PARK_RETRY_DELAY_MS,
+  maxParkRetryDelayMs = DEFAULT_PARK_MAX_RETRY_DELAY_MS,
 }) {
-  let delayMs = 1000
-  while (!leaseState.lost) {
+  const startedAt = Date.now()
+  let parkAttempts = 0
+  let delayMs = initialParkRetryDelayMs
+  let exhausted = false
+  while (!leaseState.lost && parkAttempts < maxParkAttempts) {
+    parkAttempts += 1
     let parked
     try {
       parked = await client.$executeRaw`
@@ -157,12 +170,24 @@ async function parkOutboxOutcome({
           AND "lockToken" = ${lockToken}
       `
     } catch (error) {
+      const remainingMs = maxParkDurationMs - (Date.now() - startedAt)
+      if (parkAttempts >= maxParkAttempts || remainingMs <= 0) {
+        exhausted = true
+        logger.error('Payment outbox manual-review status retry limit exceeded; leaving event in side_effect_started for reconciliation.', {
+          eventId,
+          status,
+          parkAttempts,
+          errorCode: safeErrorCode(error),
+        })
+        break
+      }
       logger.error('Payment outbox manual-review status could not be persisted; retaining the outbox lease.', {
         eventId,
+        parkAttempts,
         errorCode: safeErrorCode(error),
       })
-      await new Promise((resolve) => setTimeout(resolve, delayMs))
-      delayMs = Math.min(delayMs * 2, 30_000)
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delayMs, remainingMs)))
+      delayMs = Math.min(delayMs * 2, maxParkRetryDelayMs)
       continue
     }
 
@@ -174,12 +199,26 @@ async function parkOutboxOutcome({
       logger.error('Payment outbox side-effect outcome is unknown and requires reconciliation.', {
         eventId,
       })
+    } else if (status === 'failed_permanent' || status === 'manual_review') {
+      logger.error('Payment follow-up action exceeded max retry attempts and was parked for manual review.', {
+        eventId,
+        status,
+        errorCode: lastErrorCode,
+      })
     }
     return parked === 1 && !leaseState.lost
   }
   stopLeaseHeartbeat(leaseState)
   await heartbeat
-  await logLostLease(logger, eventId, 'email outcome quarantine')
+  if (leaseState.lost) {
+    await logLostLease(logger, eventId, 'email outcome quarantine')
+  } else if (!exhausted) {
+    logger.error('Payment outbox manual-review status retry limit exceeded; leaving event in side_effect_started for reconciliation.', {
+      eventId,
+      status,
+      parkAttempts,
+    })
+  }
   return false
 }
 
@@ -190,6 +229,11 @@ export async function processPaymentOutbox({
   logger = console,
   leaseDurationMs = DEFAULT_LEASE_DURATION_MS,
   heartbeatIntervalMs = DEFAULT_HEARTBEAT_INTERVAL_MS,
+  maxRetryAttempts = DEFAULT_MAX_RETRY_ATTEMPTS,
+  maxParkAttempts = DEFAULT_MAX_PARK_ATTEMPTS,
+  maxParkDurationMs = DEFAULT_MAX_PARK_DURATION_MS,
+  initialParkRetryDelayMs = DEFAULT_PARK_RETRY_DELAY_MS,
+  maxParkRetryDelayMs = DEFAULT_PARK_MAX_RETRY_DELAY_MS,
   failOnError = false,
 } = {}) {
   if (!client) return
@@ -198,6 +242,19 @@ export async function processPaymentOutbox({
     || heartbeatIntervalMs <= 0
     || heartbeatIntervalMs >= leaseDurationMs) {
     throw new Error('Payment outbox lease and heartbeat intervals are invalid.')
+  }
+  if (!Number.isSafeInteger(maxRetryAttempts) || maxRetryAttempts <= 0
+    || !Number.isSafeInteger(maxParkAttempts) || maxParkAttempts <= 0
+    || !Number.isSafeInteger(maxParkDurationMs) || maxParkDurationMs <= 0
+    || !Number.isSafeInteger(initialParkRetryDelayMs) || initialParkRetryDelayMs < 0
+    || !Number.isSafeInteger(maxParkRetryDelayMs) || maxParkRetryDelayMs < initialParkRetryDelayMs) {
+    throw new Error('Payment outbox retry and quarantine bounds are invalid.')
+  }
+  const parkOptions = {
+    maxParkAttempts,
+    maxParkDurationMs,
+    initialParkRetryDelayMs,
+    maxParkRetryDelayMs,
   }
   const events = await client.$queryRaw`
     SELECT "id", "orderId", "attemptId", "eventType", "attempts"
@@ -302,6 +359,7 @@ export async function processPaymentOutbox({
             logger,
             status: 'unknown',
             lastErrorCode: 'SHIPMENT_OUTCOME_UNKNOWN',
+            ...parkOptions,
           })
           continue
         }
@@ -323,6 +381,7 @@ export async function processPaymentOutbox({
             lastErrorCode: event.eventType === 'payment_success_shipment'
               ? 'SHIPMENT_OUTCOME_UNKNOWN'
               : 'SIDE_EFFECT_OUTCOME_UNKNOWN',
+            ...parkOptions,
           })
           continue
         }
@@ -348,6 +407,7 @@ export async function processPaymentOutbox({
             heartbeat,
             logger,
             status,
+            ...parkOptions,
           })
           if (status === 'preview' && parked) unresolved -= 1
           continue
@@ -399,6 +459,7 @@ export async function processPaymentOutbox({
             lastErrorCode: event.eventType === 'payment_success_shipment'
               ? 'SHIPMENT_OUTCOME_UNKNOWN'
               : 'SIDE_EFFECT_OUTCOME_UNKNOWN',
+            ...parkOptions,
           })
           continue
         }
@@ -422,6 +483,22 @@ export async function processPaymentOutbox({
           lastErrorCode: event.eventType === 'payment_success_shipment'
             ? 'SHIPMENT_OUTCOME_UNKNOWN'
             : 'SIDE_EFFECT_OUTCOME_UNKNOWN',
+          ...parkOptions,
+        })
+        continue
+      }
+      const attempts = event.attempts + 1
+      if (attempts >= maxRetryAttempts) {
+        await parkOutboxOutcome({
+          client,
+          eventId: event.id,
+          lockToken,
+          leaseState,
+          heartbeat,
+          logger,
+          status: 'failed_permanent',
+          lastErrorCode: safeErrorCode(error) || 'MAX_RETRIES_EXCEEDED',
+          ...parkOptions,
         })
         continue
       }
@@ -431,7 +508,6 @@ export async function processPaymentOutbox({
         await logLostLease(logger, event.id, 'retry scheduling')
         continue
       }
-      const attempts = event.attempts + 1
       const scheduled = await client.$executeRaw`
         UPDATE "PaymentOutboxEvent"
         SET "status" = 'retry_pending',

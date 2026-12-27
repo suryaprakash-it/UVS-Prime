@@ -385,6 +385,23 @@ export async function createShipment(
   }
 }
 
+function vendorOrderSubtotal(items = []) {
+  let totalPaise = 0
+  for (const item of items) {
+    if (item?.lineTotal !== undefined && item?.lineTotal !== null) {
+      const line = Number(item.lineTotal)
+      if (!Number.isFinite(line) || line < 0) return null
+      totalPaise += Math.round(line * 100)
+    } else {
+      const unitPrice = Number(item?.unitPrice)
+      const quantity = Number(item?.quantity)
+      if (!Number.isFinite(unitPrice) || unitPrice < 0 || !Number.isFinite(quantity) || quantity < 0) return null
+      totalPaise += Math.round(unitPrice * 100) * quantity
+    }
+  }
+  return totalPaise / 100
+}
+
 async function createVendorShipment(order, vendorOrder, { client = prisma, beforeProviderCall } = {}) {
   const providerOrderReference = `${order.orderNumber}-V${vendorOrder.id.slice(-8)}`
   const record = await client.vendorShipment.upsert({
@@ -416,10 +433,12 @@ async function createVendorShipment(order, vendorOrder, { client = prisma, befor
     data: { status: 'creating', shipmentError: null },
   })
   if (!claim.count) return false
+  const vendorSubtotal = vendorOrderSubtotal(vendorOrder.items)
   const vendorShipmentOrder = {
     ...order,
     orderNumber: providerOrderReference,
     items: vendorOrder.items,
+    ...(vendorSubtotal !== null ? { subtotal: vendorSubtotal } : {}),
     courierId: null,
     courierName: null,
   }

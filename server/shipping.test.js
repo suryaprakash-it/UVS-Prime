@@ -573,3 +573,98 @@ test('Shiprocket COD eligibility requires its COD serviceability response', asyn
   assert.equal(mixed.options[0].courier, 'COD courier')
   assert.equal(mixed.options[0].supportsCod, true)
 })
+
+
+test('Shiprocket vendor shipments send sub_total calculated from vendorOrder.items only', async (context) => {
+  const keys = ['SHIPPING_MODE', 'NODE_ENV', 'SHIPROCKET_TOKEN', 'SHIPROCKET_PICKUP_LOCATION', 'SHIPROCKET_PICKUP_PINCODE', 'SHIPROCKET_API_URL']
+  const originals = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  const originalFetch = globalThis.fetch
+  context.after(() => {
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.SHIPPING_MODE = 'shiprocket'
+  process.env.NODE_ENV = 'test'
+  process.env.SHIPROCKET_TOKEN = 'test-token'
+  process.env.SHIPROCKET_PICKUP_LOCATION = 'Primary'
+  process.env.SHIPROCKET_PICKUP_PINCODE = '560001'
+  process.env.SHIPROCKET_API_URL = 'https://shiprocket.example.test/v1'
+
+  const createdBodies = []
+  globalThis.fetch = async (url, options = {}) => {
+    const target = String(url)
+    if (target.includes('/courier/serviceability/')) {
+      return Response.json({
+        data: { available_courier_companies: [{ courier_company_id: 9, courier_name: 'FastTest' }] },
+      })
+    }
+    if (target.includes('/orders/create/adhoc')) {
+      const body = JSON.parse(options.body)
+      createdBodies.push(body)
+      return Response.json({ shipment_id: `sr-${createdBodies.length}` })
+    }
+    if (target.includes('/courier/assign/awb')) {
+      return Response.json({ response: { data: { awb_code: 'AWB-TEST', courier_name: 'FastTest', status: 'created' } } })
+    }
+    throw new Error(`Unexpected fetch: ${target}`)
+  }
+
+  const records = new Map()
+  const vendorOrders = [
+    { id: 'vendora123', orderId: 'order-mv', vendorId: 'vendor-a', items: [{ productName: 'Item A', productSlug: 'item-a', quantity: 1, unitPrice: 100 }] },
+    { id: 'vendorb456', orderId: 'order-mv', vendorId: 'vendor-b', items: [{ productName: 'Item B', productSlug: 'item-b', quantity: 2, unitPrice: 75, lineTotal: 150 }] },
+  ]
+  const order = {
+    id: 'order-mv',
+    orderNumber: 'UVS-MV-1',
+    courierMethod: 'shiprocket',
+    paymentMethod: 'online',
+    paymentStatus: 'paid',
+    status: 'confirmed',
+    shipmentId: null,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    shippingAddress: { fullName: 'Buyer Test', phone: '9876543210', line1: 'Test Street', city: 'Chennai', state: 'Tamil Nadu', pincode: '600001' },
+    contactEmail: 'buyer@example.test',
+    subtotal: 250,
+    vendorOrders,
+    cancellationRequest: null,
+  }
+  const client = {
+    order: {
+      findUnique: async () => order,
+      updateMany: async ({ data }) => { Object.assign(order, data); return { count: 1 } },
+      update: async ({ data }) => { Object.assign(order, data); return order },
+    },
+    vendorShipment: {
+      upsert: async ({ where, create }) => {
+        if (!records.has(where.vendorOrderId)) records.set(where.vendorOrderId, { id: `shipment-${where.vendorOrderId}`, updatedAt: new Date(), ...create })
+        return records.get(where.vendorOrderId)
+      },
+      updateMany: async ({ where, data }) => {
+        const record = [...records.values()].find((shipment) => shipment.id === where.id)
+        if (!record || record.shipmentId) return { count: 0 }
+        Object.assign(record, data, { updatedAt: new Date() })
+        return { count: 1 }
+      },
+      update: async ({ where, data }) => {
+        const record = [...records.values()].find((shipment) => shipment.id === where.id)
+        Object.assign(record, data, { updatedAt: new Date() })
+        return record
+      },
+      findUnique: async ({ where }) => [...records.values()].find((shipment) => shipment.id === where.id) || null,
+    },
+    vendorShipmentTrackingEvent: { createMany: async () => ({ count: 1 }) },
+  }
+
+  await createOrderShipment(order.id, {
+    client,
+    dispatchNotifications: async () => ({ email: { outcome: 'success' } }),
+  })
+
+  assert.equal(createdBodies.length, 2)
+  assert.equal(createdBodies[0].sub_total, 100)
+  assert.equal(createdBodies[1].sub_total, 150)
+})

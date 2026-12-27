@@ -1062,3 +1062,38 @@ test('password reset updates the password and revokes existing sessions', async 
   assert.equal((await fetch(`${api.baseUrl}/me`, { headers: { Authorization: `Bearer ${registration.body.data.token}` } })).status, 401)
   assert.equal((await login(api, 'buyer@example.test', 'Replacement-password-3')).response.status, 200)
 })
+
+
+test('JWT verification allows up to 30 seconds of iat clock skew and rejects larger skew', async (t) => {
+  const { createHmac } = await import('node:crypto')
+  const api = await startApi(t)
+  const user = await api.prisma.user.create({
+    data: { name: 'Skew User', email: 'skew@example.test', passwordHash: 'placeholder' },
+  })
+  const makeSkewedToken = async (skewSeconds) => {
+    const issuedAt = Math.floor(Date.now() / 1000) + skewSeconds
+    const expiresAt = issuedAt + 7 * 24 * 60 * 60
+    const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
+    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
+      sub: user.id,
+      iss: 'uvsprime-api',
+      aud: 'uvsprime-customer-api',
+      iat: issuedAt,
+      exp: expiresAt,
+      jti: `jti-${skewSeconds}`,
+    })}`
+    const signature = createHmac('sha256', process.env.AUTH_JWT_SECRET).update(unsigned).digest('base64url')
+    const token = `${unsigned}.${signature}`
+    const { hashToken } = await import('./auth.js')
+    await api.prisma.authSession.create({
+      data: { userId: user.id, tokenHash: hashToken(token), expiresAt: new Date(expiresAt * 1000) },
+    })
+    return token
+  }
+
+  const withinSkew = await makeSkewedToken(15)
+  const beyondSkew = await makeSkewedToken(45)
+
+  assert.equal((await fetch(`${api.baseUrl}/me`, { headers: { Authorization: `Bearer ${withinSkew}` } })).status, 200)
+  assert.equal((await fetch(`${api.baseUrl}/me`, { headers: { Authorization: `Bearer ${beyondSkew}` } })).status, 401)
+})
