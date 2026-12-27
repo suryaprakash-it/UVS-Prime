@@ -933,3 +933,80 @@ test('P2002 race and in-transaction duplicates share cancellation guards and ret
   assert.equal(inTxCodDup.payload.data.order.id, 'order-race-online')
   assert.equal(inTxCodDup.payload.data.payment, null)
 })
+
+
+test('placeOrder reserves coupons atomically with conditional UPDATE checking active, expiry, and usageLimit', async (context) => {
+  configureRazorpayTest(context)
+  configureOfflineShiprocket(context)
+  process.env.COD_ENABLED = 'true'
+  const rawCalls = []
+  let reserveResult = 0
+  const prisma = {
+    paymentDataEnvironment: { findUnique: async () => ({ environment: 'test' }) },
+    address: { findFirst: async () => ({ id: 'addr-1', userId: 'customer-1', fullName: 'Buyer', phone: '9876543210', line1: 'Line 1', city: 'Bengaluru', state: 'Karnataka', pincode: '560001' }) },
+    order: { findFirst: async () => null },
+    shippingConfig: { findUnique: async () => ({ standardFee: 0, expressFee: 0, codFee: 0, freeThreshold: 0 }) },
+    shippingProviderConfig: { findUnique: async () => ({ shiprocketEnabled: true, manualCourierEnabled: false }) },
+    shippingPolicy: { findMany: async () => [{ policyKey: 'GLOBAL', vendorId: null, status: 'ACTIVE', rules: [{ regionCode: 'IN:*', freeShippingThreshold: 0, standardFee: 0, expressFee: 0 }] }] },
+    $transaction: async (operation) => operation({
+      $queryRaw: async () => [],
+      $executeRaw: async (strings, ...values) => {
+        rawCalls.push({ sql: strings.join('?'), values })
+        return reserveResult
+      },
+      order: { findFirst: async () => null },
+      cart: {
+        findUnique: async () => ({
+          id: 'cart-1',
+          items: [{
+            productId: 'p1',
+            variantId: null,
+            quantity: 1,
+            product: { id: 'p1', name: 'Lamp', slug: 'lamp', price: 500, stock: 5, isActive: true, status: 'published', productType: 'simple', vendorId: null, gstRate: 18, commerceMetadata: {} },
+            variant: null,
+          }],
+        }),
+      },
+      coupon: {
+        findUnique: async () => ({
+          code: 'SAVE10',
+          type: 'percentage',
+          value: 10,
+          minOrderAmount: 0,
+          maxDiscount: null,
+          usageLimit: 5,
+          usageCount: 4,
+          expiresAt: new Date(Date.now() + 60_000),
+          isActive: true,
+        }),
+        updateMany: async () => { throw new Error('Must not use stale coupon.updateMany') },
+      },
+      shippingConfig: { findUnique: async () => ({ standardFee: 0, expressFee: 0, codFee: 0, freeThreshold: 0 }) },
+      shippingPolicy: { findMany: async () => [{ policyKey: 'GLOBAL', vendorId: null, status: 'ACTIVE', rules: [{ regionCode: 'IN:*', freeShippingThreshold: 0, standardFee: 0, expressFee: 0 }] }] },
+    }),
+  }
+
+  const controller = createOrderController({ prisma })
+  await assert.rejects(
+    controller.placeOrder({
+      user: { id: 'customer-1' },
+      body: {
+        addressId: 'addr-1',
+        email: 'buyer@example.test',
+        phone: '9876543210',
+        courierMethod: 'shiprocket',
+        paymentMethod: 'cod',
+        couponCode: 'save10',
+        requestId: '55555555-5555-4555-8555-555555555555',
+      },
+    }, responseStub()),
+    (error) => error.status === 409 && /coupon/i.test(error.message),
+  )
+
+  assert.equal(rawCalls.length, 1)
+  assert.match(rawCalls[0].sql, /UPDATE "Coupon"/)
+  assert.match(rawCalls[0].sql, /"isActive" = true/)
+  assert.match(rawCalls[0].sql, /"expiresAt" IS NULL OR "expiresAt" > statement_timestamp()/)
+  assert.match(rawCalls[0].sql, /"usageLimit" IS NULL OR "usageCount" < "usageLimit"/)
+  assert.deepEqual(rawCalls[0].values, ['SAVE10'])
+})

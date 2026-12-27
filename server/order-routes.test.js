@@ -36,9 +36,13 @@ function matchesCartItemWhere(item, where, products) {
   if (where.variantId !== undefined && item.variantId !== where.variantId) return false
   if (!where.OR) return true
   const product = products.find((entry) => entry.id === item.productId)
-  return where.OR.some((condition) => condition.variantId !== undefined
-    ? item.variantId === condition.variantId
-    : condition.product?.OR?.some((match) => match.id === item.productId || match.slug === product?.slug))
+  return where.OR.some((condition) => {
+    if (condition.variantId !== undefined && item.variantId !== condition.variantId) return false
+    if (condition.product) {
+      return Boolean(condition.product.OR?.some((match) => match.id === item.productId || match.slug === product?.slug))
+    }
+    return condition.variantId !== undefined
+  })
 }
 
 function createCartPrisma(productOverrides = {}) {
@@ -360,4 +364,70 @@ test('listOrders schedules throttled background cleanup without blocking the GET
   assert.equal(cleanupResolved, false)
   assert.equal(body.data.length, 1)
   assert.equal(body.meta.total, 1)
+})
+
+
+test('cart update and remove require explicit variantId and do not touch variants via parent product ID or slug', async (t) => {
+  const prisma = createCartPrisma({
+    productType: 'variable',
+    variationAttributes: [{ name: 'Size', values: ['S', 'M'] }],
+    variants: [
+      { id: 'var-s', sku: 'SKU-S', attributes: { Size: 'S' }, price: 100, stock: 5, isActive: true },
+      { id: 'var-m', sku: 'SKU-M', attributes: { Size: 'M' }, price: 110, stock: 5, isActive: true },
+    ],
+  })
+  prisma.testState.items.push(
+    { id: 'ci-1', cartId: 'cart-1', productId: 'product-1', variantId: 'var-s', quantity: 1 },
+    { id: 'ci-2', cartId: 'cart-1', productId: 'product-1', variantId: 'var-m', quantity: 2 },
+  )
+  const originalFindUnique = prisma.cart.findUnique
+  const variantsById = new Map([
+    ['var-s', { id: 'var-s', sku: 'SKU-S', attributes: { Size: 'S' }, price: 100, stock: 5, isActive: true }],
+    ['var-m', { id: 'var-m', sku: 'SKU-M', attributes: { Size: 'M' }, price: 110, stock: 5, isActive: true }],
+  ])
+  prisma.cart.findUnique = async () => {
+    const cart = await originalFindUnique()
+    return { ...cart, items: cart.items.map((item) => ({ ...item, variant: variantsById.get(item.variantId) || null })) }
+  }
+  const originalFindFirst = prisma.cartItem.findFirst
+  prisma.cartItem.findFirst = async (args) => {
+    const item = await originalFindFirst(args)
+    return item ? { ...item, variant: variantsById.get(item.variantId) || null } : null
+  }
+  const baseUrl = await startApi(t, prisma)
+
+  // Parent product ID/slug must NOT update arbitrary variant
+  const patchParent = await fetch(`${baseUrl}/cart/items/product-1`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ quantity: 4 }),
+  })
+  assert.equal(patchParent.status, 404)
+  assert.deepEqual(prisma.testState.items.map(({ variantId, quantity }) => ({ variantId, quantity })), [
+    { variantId: 'var-s', quantity: 1 },
+    { variantId: 'var-m', quantity: 2 },
+  ])
+
+  // Parent product slug must NOT delete all variants
+  const deleteParentSlug = await fetch(`${baseUrl}/cart/items/reading-lamp`, { method: 'DELETE' })
+  assert.equal(deleteParentSlug.status, 200)
+  assert.equal(prisma.testState.items.length, 2)
+
+  // Explicit variantId updates and removes only that variant
+  const patchVariant = await fetch(`${baseUrl}/cart/items/var-s`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ quantity: 3 }),
+  })
+  assert.equal(patchVariant.status, 200)
+  assert.deepEqual(prisma.testState.items.map(({ variantId, quantity }) => ({ variantId, quantity })), [
+    { variantId: 'var-s', quantity: 3 },
+    { variantId: 'var-m', quantity: 2 },
+  ])
+
+  const deleteVariant = await fetch(`${baseUrl}/cart/items/var-s`, { method: 'DELETE' })
+  assert.equal(deleteVariant.status, 200)
+  assert.deepEqual(prisma.testState.items.map(({ variantId, quantity }) => ({ variantId, quantity })), [
+    { variantId: 'var-m', quantity: 2 },
+  ])
 })

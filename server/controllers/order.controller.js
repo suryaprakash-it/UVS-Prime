@@ -1205,7 +1205,10 @@ export function createOrderController({ prisma, scheduleExpiredOrderCleanup = tr
             cartId: cart.id,
             OR: [
               { variantId: request.params.productId },
-              { product: { OR: [{ id: request.params.productId }, { slug: request.params.productId }] } },
+              {
+                variantId: null,
+                product: { OR: [{ id: request.params.productId }, { slug: request.params.productId }] },
+              },
             ],
           },
           include: {
@@ -1243,7 +1246,10 @@ export function createOrderController({ prisma, scheduleExpiredOrderCleanup = tr
             cartId: cart.id,
             OR: [
               { variantId: request.params.productId },
-              { product: { OR: [{ id: request.params.productId }, { slug: request.params.productId }] } },
+              {
+                variantId: null,
+                product: { OR: [{ id: request.params.productId }, { slug: request.params.productId }] },
+              },
             ],
           },
         })
@@ -1357,23 +1363,17 @@ export function createOrderController({ prisma, scheduleExpiredOrderCleanup = tr
           if (input.paymentMethod === 'cod') assertCodOrderValueEligible(totals.total)
           let couponUsageCounted = false
           if (totals.couponCode) {
-            const coupon = await tx.coupon.findUnique({ where: { code: totals.couponCode } })
-            if (!coupon) {
-              const error = new Error('This coupon is no longer available.')
-              error.status = 409
-              throw error
-            }
-            const reserved = await tx.coupon.updateMany({
-              where: {
-                code: totals.couponCode,
-                isActive: true,
-                usageCount: coupon.usageLimit === null ? undefined : { lt: coupon.usageLimit },
-                expiresAt: coupon.expiresAt ? { gt: new Date() } : undefined,
-              },
-              data: { usageCount: { increment: 1 } },
-            })
-            if (!reserved.count) {
-              const error = new Error('This coupon has reached its usage limit.')
+            const reservedCount = await tx.$executeRaw`
+              UPDATE "Coupon"
+              SET "usageCount" = "usageCount" + 1,
+                  "updatedAt" = statement_timestamp()
+              WHERE "code" = ${totals.couponCode}
+                AND "isActive" = true
+                AND ("expiresAt" IS NULL OR "expiresAt" > statement_timestamp())
+                AND ("usageLimit" IS NULL OR "usageCount" < "usageLimit")
+            `
+            if (reservedCount !== 1) {
+              const error = new Error('This coupon is no longer available or has reached its usage limit.')
               error.status = 409
               throw error
             }

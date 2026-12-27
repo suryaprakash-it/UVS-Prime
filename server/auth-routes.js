@@ -110,14 +110,28 @@ export function createSupplementaryAuthRouter({
 
     const email = identity.email.trim().toLowerCase()
     const name = (identity.name || email.split('@')[0]).trim().slice(0, 100) || 'UVS Prime customer'
-    const passwordHash = await hashPassword(randomBytes(32).toString('hex'))
+    const existingUser = await prisma.user.findUnique({
+      where: { email },
+      select: { ...SESSION_USER, role: true },
+    })
+    if (existingUser && existingUser.role !== 'customer') {
+      return response.status(403).json({ error: { message: 'Google sign-in is only available for customer accounts.' } })
+    }
+    const passwordHash = existingUser ? null : await hashPassword(randomBytes(32).toString('hex'))
     const result = await prisma.$transaction(async (tx) => {
-      const user = await tx.user.upsert({
-        where: { email },
-        create: { name, email, passwordHash },
-        update: {},
-        select: { ...SESSION_USER, role: true },
-      })
+      const user = existingUser
+        ? await tx.user.findUnique({ where: { id: existingUser.id }, select: { ...SESSION_USER, role: true } })
+        : await tx.user.upsert({
+            where: { email },
+            create: { name, email, passwordHash },
+            update: {},
+            select: { ...SESSION_USER, role: true },
+          })
+      if (!user) {
+        const error = new Error('Account could not be loaded. Please try again.')
+        error.status = 409
+        throw error
+      }
       if (user.role !== 'customer') {
         const error = new Error('Google sign-in is only available for customer accounts.')
         error.status = 403
@@ -298,12 +312,11 @@ export function createSupplementaryAuthRouter({
       password: passwordSchema,
     }).strict().parse(request.body)
     const tokenHash = hashToken(input.token)
-    const passwordHash = await hashPassword(input.password)
-
     const reset = await prisma.passwordResetToken.findUnique({ where: { tokenHash } })
     if (!reset || reset.consumedAt || reset.expiresAt <= new Date()) {
       return response.status(400).json({ error: { message: 'This password reset link is invalid or expired.' } })
     }
+    const passwordHash = await hashPassword(input.password)
 
     const now = new Date()
     const consumed = await prisma.$transaction(async (tx) => {

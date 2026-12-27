@@ -1097,3 +1097,46 @@ test('JWT verification allows up to 30 seconds of iat clock skew and rejects lar
   assert.equal((await fetch(`${api.baseUrl}/me`, { headers: { Authorization: `Bearer ${withinSkew}` } })).status, 200)
   assert.equal((await fetch(`${api.baseUrl}/me`, { headers: { Authorization: `Bearer ${beyondSkew}` } })).status, 401)
 })
+
+
+test('reset-password and existing-user Google sign-in avoid unnecessary bcrypt hashing', async (t) => {
+  const originalHash = bcrypt.hash
+  let hashCalls = 0
+  bcrypt.hash = (...args) => {
+    hashCalls += 1
+    return originalHash.apply(bcrypt, args)
+  }
+  t.after(() => { bcrypt.hash = originalHash })
+
+  const api = await startApi(t, {
+    googleClientId: 'test-google-client-id',
+    googleIdentityClient: {
+      verifyIdToken: async () => ({
+        getPayload: () => ({ email: 'existing-google@example.test', email_verified: true, name: 'Existing Google' }),
+      }),
+    },
+  })
+
+  // 1. Invalid reset token must NOT invoke bcrypt.hash
+  hashCalls = 0
+  const invalidReset = await fetch(`${api.baseUrl}/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: 'a'.repeat(64), password: 'Replacement-password-3' }),
+  })
+  assert.equal(invalidReset.status, 400)
+  assert.equal(hashCalls, 0)
+
+  // 2. Existing Google customer login must NOT invoke bcrypt.hash
+  await api.prisma.user.create({
+    data: { name: 'Existing Google', email: 'existing-google@example.test', passwordHash: 'existing-hash' },
+  })
+  hashCalls = 0
+  const googleLogin = await fetch(`${api.baseUrl}/google`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credential: 'fake-id-token' }),
+  })
+  assert.equal(googleLogin.status, 200)
+  assert.equal(hashCalls, 0)
+})

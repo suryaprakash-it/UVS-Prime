@@ -252,3 +252,24 @@ test('test local fallback remains available as configured for offline tests', as
   assert.equal(uploaded.url, '/uploads/image/test-image.png')
   assert.deepEqual(await readFile(path.join(uploadDir, 'image', 'test-image.png')), png)
 })
+
+
+test('Supabase media adapter applies fetch timeout and maps TimeoutError to 504', async () => {
+  let seenSignal
+  const storage = createSupabaseMediaStorage({
+    env: config,
+    timeoutMs: 250,
+    fetchImpl: async (_url, options) => {
+      seenSignal = options.signal
+      const error = new Error('The operation was aborted due to timeout')
+      error.name = 'TimeoutError'
+      throw error
+    },
+  })
+
+  await assert.rejects(storage.upload({ buffer: png, kind: 'image' }), {
+    status: 504,
+    message: 'Supabase Storage upload timed out. The file could not be uploaded.',
+  })
+  assert.ok(seenSignal instanceof AbortSignal)
+})

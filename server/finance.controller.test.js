@@ -451,10 +451,11 @@ test('finance authorization requires an active global finance grant', async () =
   await authorizeFinance(request, {}, (error) => { nextError = error })
 
   assert.equal(nextError, undefined)
-  assert.equal(queries.length, 3)
+  assert.equal(queries.length, 4)
   assert.deepEqual(queries.map((query) => query.where.permission).sort(), [
     'MARKETPLACE_ADMIN_REVIEW',
     'MARKETPLACE_FINANCE_ADMIN',
+    'MARKETPLACE_PAYOUT_POLICY_ADMIN',
     'MARKETPLACE_PAYOUT_RECONCILER',
   ])
   for (const query of queries) {

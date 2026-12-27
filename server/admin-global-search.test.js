@@ -198,3 +198,46 @@ test('global Admin search omits vendor data for conflicting marketplace grants',
   assert.deepEqual(results.vendors, [])
   assert.equal(api.calls.some(({ kind }) => kind === 'vendor'), false)
 })
+
+
+test('marketplace SoD blocks payout-policy grant combined with review, finance, or reconciliation across all authorizers and search', async (t) => {
+  const {
+    canSearchMarketplaceEntities,
+    createMarketplaceFinanceAuthorization,
+    createMarketplacePayoutPolicyAuthorization,
+    createMarketplacePayoutReadAuthorization,
+    createMarketplacePayoutReconciliationAuthorization,
+    createMarketplaceReviewAuthorization,
+  } = await import('./middleware/marketplace.js')
+
+  const makePrisma = (permissions) => ({
+    marketplacePermissionGrant: {
+      findFirst: async ({ where }) => permissions.includes(where.permission) ? { id: `grant-${where.permission}` } : null,
+    },
+  })
+  const runMiddleware = (middleware) => new Promise((resolve) => {
+    const request = { user: { id: 'admin-1', role: 'admin' } }
+    middleware(request, {}, (error) => resolve(error || null))
+  })
+
+  for (const conflict of [
+    ['MARKETPLACE_PAYOUT_POLICY_ADMIN', 'MARKETPLACE_ADMIN_REVIEW'],
+    ['MARKETPLACE_PAYOUT_POLICY_ADMIN', 'MARKETPLACE_FINANCE_ADMIN'],
+    ['MARKETPLACE_PAYOUT_POLICY_ADMIN', 'MARKETPLACE_PAYOUT_RECONCILER'],
+  ]) {
+    const prisma = makePrisma(conflict)
+    assert.equal(await canSearchMarketplaceEntities(prisma, 'admin-1'), false)
+    assert.equal((await runMiddleware(createMarketplacePayoutPolicyAuthorization(prisma)))?.status, 403)
+    assert.equal((await runMiddleware(createMarketplacePayoutReconciliationAuthorization(prisma)))?.status, 403)
+    assert.equal((await runMiddleware(createMarketplaceReviewAuthorization(prisma)))?.status, 403)
+    assert.equal((await runMiddleware(createMarketplacePayoutReadAuthorization(prisma)))?.status, 403)
+    assert.equal((await runMiddleware(createMarketplaceFinanceAuthorization(prisma)))?.status, 403)
+  }
+
+  const api = await startSearchApi(t, {
+    marketplacePermissions: ['MARKETPLACE_PAYOUT_POLICY_ADMIN', 'MARKETPLACE_ADMIN_REVIEW'],
+  })
+  const response = await fetch(`${api.baseUrl}?q=uvs`, { headers: bearer(api.adminToken) })
+  assert.equal(response.status, 200)
+  assert.deepEqual((await response.json()).data.vendors, [])
+})

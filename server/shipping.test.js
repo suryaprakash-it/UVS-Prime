@@ -668,3 +668,154 @@ test('Shiprocket vendor shipments send sub_total calculated from vendorOrder.ite
   assert.equal(createdBodies[0].sub_total, 100)
   assert.equal(createdBodies[1].sub_total, 150)
 })
+
+
+test('vendor shipment partial failure records partially_created instead of overwriting progress as failed', async (context) => {
+  const keys = ['SHIPPING_MODE', 'NODE_ENV', 'SHIPROCKET_TOKEN', 'SHIPROCKET_PICKUP_LOCATION', 'SHIPROCKET_PICKUP_PINCODE', 'SHIPROCKET_API_URL']
+  const originals = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  const originalFetch = globalThis.fetch
+  context.after(() => {
+    globalThis.fetch = originalFetch
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.SHIPPING_MODE = 'shiprocket'
+  process.env.NODE_ENV = 'test'
+  process.env.SHIPROCKET_TOKEN = 'test-token'
+  process.env.SHIPROCKET_PICKUP_LOCATION = 'Primary'
+  process.env.SHIPROCKET_PICKUP_PINCODE = '560001'
+  process.env.SHIPROCKET_API_URL = 'https://shiprocket.example.test/v1'
+
+  let createCalls = 0
+  globalThis.fetch = async (url) => {
+    const target = String(url)
+    if (target.includes('/courier/serviceability/')) {
+      return Response.json({ data: { available_courier_companies: [{ courier_company_id: 9, courier_name: 'FastTest' }] } })
+    }
+    if (target.includes('/orders/create/adhoc')) {
+      createCalls += 1
+      if (createCalls === 1) return Response.json({ shipment_id: 'sr-vendor-a' })
+      return Response.json({ message: 'error' }, { status: 500 })
+    }
+    if (target.includes('/courier/assign/awb')) {
+      return Response.json({ response: { data: { awb_code: 'AWB-A', courier_name: 'FastTest', status: 'created' } } })
+    }
+    throw new Error(`Unexpected fetch: ${target}`)
+  }
+
+  const records = new Map()
+  const vendorOrders = [
+    { id: 'vendor-ok', orderId: 'order-partial', vendorId: 'vendor-a', items: [{ productName: 'Item A', productSlug: 'a', quantity: 1, unitPrice: 100 }] },
+    { id: 'vendor-fail', orderId: 'order-partial', vendorId: 'vendor-b', items: [{ productName: 'Item B', productSlug: 'b', quantity: 1, unitPrice: 200 }] },
+  ]
+  const order = {
+    id: 'order-partial',
+    orderNumber: 'UVS-PARTIAL-1',
+    courierMethod: 'shiprocket',
+    paymentMethod: 'online',
+    paymentStatus: 'paid',
+    status: 'confirmed',
+    shipmentId: null,
+    shipmentStatus: null,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    shippingAddress: { fullName: 'Buyer', phone: '9876543210', line1: 'Line 1', city: 'Chennai', state: 'Tamil Nadu', pincode: '600001' },
+    contactEmail: 'buyer@example.test',
+    subtotal: 300,
+    vendorOrders,
+    cancellationRequest: null,
+  }
+  const client = {
+    order: {
+      findUnique: async () => order,
+      updateMany: async ({ where, data }) => {
+        if (where.status?.not === 'cancelled' && order.status === 'cancelled') return { count: 0 }
+        Object.assign(order, data)
+        return { count: 1 }
+      },
+      update: async () => { throw new Error('Should use guarded updateMany') },
+    },
+    vendorShipment: {
+      upsert: async ({ where, create }) => {
+        if (!records.has(where.vendorOrderId)) records.set(where.vendorOrderId, { id: `sh-${where.vendorOrderId}`, updatedAt: new Date(), ...create })
+        return records.get(where.vendorOrderId)
+      },
+      updateMany: async ({ where, data }) => {
+        const record = [...records.values()].find((item) => item.id === where.id)
+        if (!record || record.shipmentId) return { count: 0 }
+        Object.assign(record, data, { updatedAt: new Date() })
+        return { count: 1 }
+      },
+      update: async ({ where, data }) => {
+        const record = [...records.values()].find((item) => item.id === where.id)
+        Object.assign(record, data, { updatedAt: new Date() })
+        return record
+      },
+      findUnique: async ({ where }) => [...records.values()].find((item) => item.id === where.id) || null,
+    },
+    vendorShipmentTrackingEvent: { createMany: async () => ({ count: 1 }) },
+  }
+
+  const outcome = await createOrderShipment(order.id, { client })
+  assert.deepEqual(outcome, { outcome: 'unknown' })
+  assert.equal(order.shipmentStatus, 'partially_created')
+  assert.match(order.shipmentError, /1 of 2 vendor shipment/)
+  assert.equal(records.get('vendor-ok').status, 'created')
+  assert.equal(records.get('vendor-fail').status, 'failed')
+})
+
+test('single shipment isolates notification failures and respects concurrent cancellation', async (context) => {
+  const keys = ['SHIPPING_MODE', 'NODE_ENV']
+  const originals = Object.fromEntries(keys.map((key) => [key, process.env[key]]))
+  context.after(() => {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  })
+  process.env.SHIPPING_MODE = 'mock'
+  process.env.NODE_ENV = 'test'
+
+  const order = {
+    id: 'order-notif-fail',
+    orderNumber: 'UVS-NOTIF-1',
+    courierMethod: 'shiprocket',
+    paymentMethod: 'online',
+    paymentStatus: 'paid',
+    status: 'confirmed',
+    shipmentId: null,
+    shipmentStatus: null,
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    shippingAddress: { fullName: 'Buyer', phone: '9876543210', line1: 'Line 1', city: 'Chennai', state: 'Tamil Nadu', pincode: '600001' },
+    contactEmail: 'buyer@example.test',
+    subtotal: 100,
+    items: [{ productName: 'Item', productSlug: 'item', quantity: 1, unitPrice: 100 }],
+    vendorOrders: [],
+    cancellationRequest: null,
+  }
+  let updateManyCalls = []
+  const client = {
+    order: {
+      findUnique: async () => order,
+      updateMany: async ({ where, data }) => {
+        updateManyCalls.push({ where, data })
+        if (where.status?.not === 'cancelled' && order.status === 'cancelled') return { count: 0 }
+        Object.assign(order, data)
+        return { count: 1 }
+      },
+      update: async () => { throw new Error('Should use guarded updateMany') },
+    },
+    webhookEvent: { create: async () => ({}) },
+  }
+
+  // Notification throw after shipment succeeds must NOT overwrite shipmentStatus with failed
+  const result = await createOrderShipment(order.id, {
+    client,
+    dispatchNotifications: async () => { throw new Error('smtp down') },
+  })
+  assert.deepEqual(result, { outcome: 'unknown' })
+  assert.equal(order.shipmentStatus, 'created')
+  assert.equal(order.shipmentError, null)
+  assert.ok(updateManyCalls.every(({ where }) => where.status?.not === 'cancelled'))
+})

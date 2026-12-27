@@ -117,12 +117,14 @@ test('payout policy authorization requires an admin role and an explicit active 
   await authorize(request, {}, (error) => { nextError = error })
 
   assert.equal(nextError, undefined)
-  assert.deepEqual(queries[0], {
+  const policyQuery = queries.find((query) => query.permission === 'MARKETPLACE_PAYOUT_POLICY_ADMIN')
+  assert.equal(queries.length, 4)
+  assert.deepEqual(policyQuery, {
     subjectUserId: 'owner-a',
     permission: 'MARKETPLACE_PAYOUT_POLICY_ADMIN',
     scopeVendorId: null,
     revokedAt: null,
-    grantedAt: { lte: queries[0].grantedAt.lte },
+    grantedAt: { lte: policyQuery.grantedAt.lte },
   })
 
   nextError = undefined

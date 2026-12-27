@@ -536,31 +536,52 @@ export async function createOrderShipment(orderId, {
     return
   }
   if (order.courierMethod === 'shiprocket' && order.vendorOrders?.length) {
-    try {
-      let createdAny = false
-      for (const vendorOrder of order.vendorOrders) {
-        createdAny = await createVendorShipment(order, vendorOrder, { client, beforeProviderCall }) || createdAny
+    let createdAny = false
+    let succeededCount = 0
+    const failedErrors = []
+    for (const vendorOrder of order.vendorOrders) {
+      try {
+        const created = await createVendorShipment(order, vendorOrder, { client, beforeProviderCall })
+        createdAny = created || createdAny
+        succeededCount += 1
+      } catch (error) {
+        if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
+        console.error('Unable to create vendor shipping shipment.', safeErrorMetadata(error))
+        failedErrors.push(error)
       }
+    }
+    if (failedErrors.length > 0) {
+      const partialSuccess = succeededCount > 0
+      const summary = failedErrors[0]?.message || 'Shipment creation failed.'
       await client.order.updateMany({
         where: { id: order.id, status: { not: 'cancelled' } },
-        data: { shipmentStatus: 'created', shipmentCreatedAt: new Date(), shipmentError: null },
-      })
-      if (!createdAny) return
-    } catch (error) {
-      if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
-      console.error('Unable to create vendor shipping shipments.', safeErrorMetadata(error))
-      await client.order.update({
-        where: { id: order.id },
-        data: { shipmentStatus: 'failed', shipmentError: error.message || 'Shipment creation failed.' },
+        data: {
+          shipmentStatus: partialSuccess ? 'partially_created' : 'failed',
+          ...(partialSuccess ? { shipmentCreatedAt: new Date() } : {}),
+          shipmentError: partialSuccess
+            ? `${failedErrors.length} of ${order.vendorOrders.length} vendor shipment(s) failed: ${summary}`
+            : summary,
+        },
       })
       return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
     }
-    await beforeProviderCall?.()
-    const notifications = await dispatchNotifications(
-      { orderId: order.id, event: 'shipment' },
-      { beforeSideEffect: beforeProviderCall },
-    )
-    if (notifications.email?.outcome === PROVIDER_OUTCOMES.UNKNOWN) {
+    await client.order.updateMany({
+      where: { id: order.id, status: { not: 'cancelled' } },
+      data: { shipmentStatus: 'created', shipmentCreatedAt: new Date(), shipmentError: null },
+    })
+    if (!createdAny) return
+    try {
+      await beforeProviderCall?.()
+      const notifications = await dispatchNotifications(
+        { orderId: order.id, event: 'shipment' },
+        { beforeSideEffect: beforeProviderCall },
+      )
+      if (notifications.email?.outcome === PROVIDER_OUTCOMES.UNKNOWN) {
+        return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
+      }
+    } catch (error) {
+      if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
+      console.error('Shipment created but shipment notification failed.', safeErrorMetadata(error))
       return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
     }
     return
@@ -591,28 +612,44 @@ export async function createOrderShipment(orderId, {
     })
     return
   }
+  let shipment
   try {
-    const shipment = await createShipment(order, async ({ shipmentId, shipmentStatus }) => {
-      await client.order.update({
-        where: { id: order.id },
+    shipment = await createShipment(order, async ({ shipmentId, shipmentStatus }) => {
+      await client.order.updateMany({
+        where: { id: order.id, status: { not: 'cancelled' } },
         data: { shipmentId, shipmentStatus, shipmentCreatedAt: new Date() },
       })
     }, { beforeProviderCall })
-    if (shipment.enabled) {
-      await client.order.update({
-        where: { id: order.id },
-        data: {
-          courierId: shipment.courierId || order.courierId || null,
-          awbCode: shipment.awbCode,
-          courierName: shipment.courierName,
-          trackingUrl: shipment.trackingUrl,
-          shipmentStatus: shipment.shipmentStatus,
-          shipmentError: null,
-        },
-      })
-      if (shippingMode() === 'mock') {
-        await appendMockTrackingEvent(order.id, shipment.shipmentStatus)
-      }
+  } catch (error) {
+    if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
+    console.error('Unable to create shipping shipment.', safeErrorMetadata(error))
+    const current = await client.order.findUnique({ where: { id: order.id }, select: { shipmentId: true } })
+    await client.order.updateMany({
+      where: { id: order.id, status: { not: 'cancelled' } },
+      data: {
+        shipmentStatus: current?.shipmentId ? 'created' : 'failed',
+        shipmentError: error.message || 'Shipment creation failed.',
+      },
+    })
+    return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
+  }
+  if (shipment.enabled) {
+    const updated = await client.order.updateMany({
+      where: { id: order.id, status: { not: 'cancelled' } },
+      data: {
+        courierId: shipment.courierId || order.courierId || null,
+        awbCode: shipment.awbCode,
+        courierName: shipment.courierName,
+        trackingUrl: shipment.trackingUrl,
+        shipmentStatus: shipment.shipmentStatus,
+        shipmentError: null,
+      },
+    })
+    if (updated?.count === 0) return
+    if (shippingMode() === 'mock') {
+      await appendMockTrackingEvent(order.id, shipment.shipmentStatus)
+    }
+    try {
       await beforeProviderCall?.()
       const notifications = await dispatchNotifications(
         { orderId: order.id, event: 'shipment' },
@@ -621,19 +658,11 @@ export async function createOrderShipment(orderId, {
       if (notifications.email?.outcome === PROVIDER_OUTCOMES.UNKNOWN) {
         return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
       }
+    } catch (error) {
+      if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
+      console.error('Shipment created but shipment notification failed.', safeErrorMetadata(error))
+      return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
     }
-  } catch (error) {
-    if (error?.code === 'OUTBOX_LEASE_UNCERTAIN') throw error
-    console.error('Unable to create shipping shipment.', safeErrorMetadata(error))
-    const current = await client.order.findUnique({ where: { id: order.id }, select: { shipmentId: true } })
-    await client.order.update({
-      where: { id: order.id },
-      data: {
-        shipmentStatus: current?.shipmentId ? 'created' : 'failed',
-        shipmentError: error.message || 'Shipment creation failed.',
-      },
-    })
-    return { outcome: PROVIDER_OUTCOMES.UNKNOWN }
   }
 }
 

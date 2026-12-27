@@ -4,6 +4,7 @@ const DEFAULT_IMAGE_LIMIT = 10 * 1024 * 1024
 const DEFAULT_VIDEO_LIMIT = 100 * 1024 * 1024
 const MAX_IMAGE_LIMIT = 20 * 1024 * 1024
 const MAX_VIDEO_LIMIT = 100 * 1024 * 1024
+const DEFAULT_UPLOAD_TIMEOUT_MS = 30_000
 
 const IMAGE_TYPES = [
   { mimeType: 'image/jpeg', extension: 'jpg', matches: (bytes) => bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff },
@@ -87,6 +88,7 @@ export function createSupabaseMediaStorage({
   env = process.env,
   fetchImpl = fetch,
   createId = randomUUID,
+  timeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
 } = {}) {
   return {
     getLimits() {
@@ -125,9 +127,16 @@ export function createSupabaseMediaStorage({
             'x-upsert': 'false',
           },
           body: buffer,
+          signal: AbortSignal.timeout(timeoutMs),
         })
-      } catch {
-        throw Object.assign(new Error('Supabase Storage is unavailable. The file could not be uploaded.'), { status: 502 })
+      } catch (error) {
+        const timedOut = error?.name === 'TimeoutError' || error?.name === 'AbortError'
+        throw Object.assign(
+          new Error(timedOut
+            ? 'Supabase Storage upload timed out. The file could not be uploaded.'
+            : 'Supabase Storage is unavailable. The file could not be uploaded.'),
+          { status: timedOut ? 504 : 502 },
+        )
       }
       if (!response.ok) {
         throw Object.assign(new Error('Supabase Storage is unavailable. The file could not be uploaded.'), { status: 502 })
